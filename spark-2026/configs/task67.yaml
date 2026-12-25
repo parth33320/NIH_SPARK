@@ -1,0 +1,27 @@
+task_id: 67
+name: dbgap_semantic_variable_normalization
+metric: MAA
+model:
+  backend: real
+  models_dir: /models
+  embedder_id: BAAI/bge-small-en-v1.5
+io:
+  input_format: jsonl          # TODO(DEC30): Update to jsonl | csv | tsv
+  output_format: jsonl         # TODO(DEC30): Update to official output extension
+  output_file: task67_predictions.jsonl
+  schema_mapping:
+    # TODO(DEC30): Replace left-hand keys with official Dec 30 input/output column names
+    input_map:
+      variable_id: phv
+      table_id: pht
+      study_id: phs
+    output_map:
+      phv: phv
+      semantic_domain: semantic_domain
+      target_vocabulary: target_vocabulary
+      mapped_code: mapped_code
+      mapped_label: mapped_label
+      confidence: confidence
+      synthesized_context: synthesized_context
+db_path: /tmp/spark_work/dbgap.sqlite
+vocab_path: /data/vocab/ontologies.jsonl

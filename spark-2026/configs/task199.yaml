@@ -1,0 +1,26 @@
+task_id: 199
+name: pubmed_open_ended_exploratory_synthesis
+metrics: [GNF1, GNP, CCA]
+model:
+  backend: real
+  models_dir: /models
+  reranker_id: cross-encoder/ms-marco-MiniLM-L-6-v2
+  nli_id: cross-encoder/nli-deberta-v3-xsmall
+io:
+  input_format: jsonl          # TODO(DEC30): Update to official query file format
+  output_format: jsonl         # TODO(DEC30): Update to official submission format
+  queries_file: queries.jsonl
+  output_file: task199_predictions.jsonl
+  exact_output_keys: [response_str, sentences, references]
+  schema_mapping:
+    # TODO(DEC30): Confirm query input field names and whether query_id is emitted
+    input_map:
+      id: query_id
+      text: query
+    output_map:
+      response_str: response_str
+      sentences: sentences
+      references: references
+db_path: /tmp/spark_work/pubmed.sqlite
+pmcids_file: Challenge_PMCIDs.txt
+entailment_threshold: 0.65

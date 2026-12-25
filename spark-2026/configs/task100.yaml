@@ -1,0 +1,23 @@
+task_id: 100
+name: dbgap_conversational_cohort_feasibility
+metric: NDCG
+model:
+  backend: real
+  models_dir: /models
+  embedder_id: BAAI/bge-small-en-v1.5
+io:
+  input_format: jsonl          # TODO(DEC30): Update to official query file format
+  output_format: jsonl         # TODO(DEC30): Update to official submission format
+  queries_file: queries.jsonl
+  output_file: task100_predictions.jsonl
+  allow_empty_abstention: true # Empty list [] permitted when zero studies satisfy constraints
+  schema_mapping:
+    # TODO(DEC30): Replace with official Dec 30 Task 100 query/submission keys
+    input_map:
+      id: query_id
+      text: query
+    output_map:
+      query_id: query_id
+      studies: studies
+db_path: /tmp/spark_work/dbgap.sqlite
+top_k: 20

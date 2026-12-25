@@ -1,0 +1,24 @@
+task_id: 166
+name: pubmed_known_item_provenance_retrieval
+metric: MRR@5
+model:
+  backend: real
+  models_dir: /models
+  reranker_id: cross-encoder/ms-marco-MiniLM-L-6-v2
+io:
+  input_format: jsonl          # TODO(DEC30): Update to official query file format
+  output_format: jsonl         # TODO(DEC30): Update to official submission format
+  queries_file: queries.jsonl
+  output_file: task166_predictions.jsonl
+  schema_mapping:
+    # TODO(DEC30): Replace with official Dec 30 Task 166 query/submission keys
+    input_map:
+      id: query_id
+      text: query
+    output_map:
+      query_id: query_id
+      ranked_pmcids: ranked_pmcids
+      ranked_pmids: ranked_pmids
+db_path: /tmp/spark_work/pubmed.sqlite
+pmcids_file: Challenge_PMCIDs.txt
+top_k: 5
