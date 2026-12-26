@@ -150,6 +150,33 @@ class TestTask67AgainstIndex(VocabFixture):
                 run_task67(db_path=Path(d) / "x.sqlite", input_path=None, output_path=Path(d) / "o.jsonl", vocab_db=Path(d) / "missing.sqlite")
 
 
+class TestEvalTask1Script(VocabFixture):
+    def test_prints_backend_and_explains_a_row(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        from scripts import eval_task1_sample
+
+        with tempfile.TemporaryDirectory() as d:
+            sample = Path(d) / "sample.jsonl"
+            row = {"metadata": {"mapping_id": "dbT1_001"},
+                   "source_variable": {"study_accession": "phs1", "variable_accession": "phv1", "variable_name": "FBG",
+                                       "variable_description": "Fasting blood sugar"},
+                   "mapping_targets": {"mapping_type": "exact", "LOINC_targets": ["2339-0 | Glucose [Mass/volume] in Blood"],
+                                       "SNOMED_CT_targets": [], "RxNorm_targets": [], "UMLS_targets": []}}
+            sample.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                eval_task1_sample.main(["--index-dir", str(self.index_dir), "--sample", str(sample), "--explain", "FBG", "--top", "3"])
+        text = out.getvalue()
+        self.assertTrue(text.startswith("backend=mock (DeterministicMockSuite)"))
+        self.assertIn("NOT the real models", text)
+        self.assertIn("=== FBG (dbT1_001) ===", text)
+        self.assertIn("official LOINC 2339-0:", text)
+        self.assertIn("OR stage:", text)
+
+
 class TestLicensedFilesNeverCommitted(unittest.TestCase):
     def test_gitignore_covers_licensed_sources_and_the_built_index(self) -> None:
         if shutil.which("git") is None or not (REPO / ".git").exists():

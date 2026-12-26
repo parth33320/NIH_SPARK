@@ -31,7 +31,15 @@ def _squash(x: float) -> float:
     return x if 0.0 <= x <= 1.0 else 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, x))))
 
 
-def _score(cands: list[Candidate], query: str, suite: OfflineModelSuite, prior_vocab: str) -> list[tuple[float, Candidate]]:
+def score_candidates(
+    cands: list[Candidate], query: str, suite: OfflineModelSuite, prior_vocab: str
+) -> list[tuple[float, Candidate, dict[str, float]]]:
+    """
+    (final, candidate, parts) best first. `parts` holds every term of the final score, for diagnostics:
+    rerank_out (what suite.rerank returned: the real backend already applies a sigmoid to the logit), rerank (after _squash),
+    dense (cosine), lex (normalised bm25), prior.
+    final = min(1, 0.55*rerank + 0.30*dense + 0.15*lex + prior).
+    """
     if not cands:
         return []
     texts = [c.text() for c in cands]
@@ -40,11 +48,31 @@ def _score(cands: list[Candidate], query: str, suite: OfflineModelSuite, prior_v
     d_vecs = suite.embed_documents(texts)
     scored = []
     for c, r, d in zip(cands, rerank, d_vecs):
-        dense = max(0.0, suite.cosine_similarity(q_vec, d))
-        s = 0.55 * _squash(r) + 0.30 * dense + 0.15 * c.lex + (DOMAIN_PRIOR if c.vocab == prior_vocab else 0.0)
-        scored.append((min(s, 1.0), c))
+        parts = {
+            "rerank_out": float(r),
+            "rerank": _squash(r),
+            "dense": max(0.0, suite.cosine_similarity(q_vec, d)),
+            "lex": c.lex,
+            "prior": DOMAIN_PRIOR if c.vocab == prior_vocab else 0.0,
+        }
+        s = 0.55 * parts["rerank"] + 0.30 * parts["dense"] + 0.15 * parts["lex"] + parts["prior"]
+        scored.append((min(s, 1.0), c, parts))
     scored.sort(key=lambda t: -t[0])
     return scored
+
+
+def _score(cands: list[Candidate], query: str, suite: OfflineModelSuite, prior_vocab: str) -> list[tuple[float, Candidate]]:
+    return [(s, c) for s, c, _ in score_candidates(cands, query, suite, prior_vocab)]
+
+
+def variable_query(
+    var_row: dict[str, Any], table_meta: dict[str, Any] | None = None, study_meta: dict[str, Any] | None = None
+) -> tuple[str, str, str, str]:
+    """(query text, semantic domain, prior vocabulary, synthesized context) exactly as the mapper uses them."""
+    context = synthesize_variable_context(var_row, table_meta=table_meta, study_meta=study_meta)
+    domain = route_semantic_type(var_row, context)
+    query = f"{var_row.get('name', '')} {var_row.get('description', '')}".strip()
+    return query, domain, DOMAIN_TO_VOCAB[domain], context
 
 
 def normalize_variable_indexed(
@@ -54,10 +82,7 @@ def normalize_variable_indexed(
     table_meta: dict[str, Any] | None = None,
     study_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    context = synthesize_variable_context(var_row, table_meta=table_meta, study_meta=study_meta)
-    domain = route_semantic_type(var_row, context)
-    prior = DOMAIN_TO_VOCAB[domain]
-    query = f"{var_row.get('name', '')} {var_row.get('description', '')}".strip()
+    query, domain, prior, context = variable_query(var_row, table_meta, study_meta)
 
     best_per_vocab: dict[str, tuple[float, Candidate]] = {}
     for v in PREFERRED:
