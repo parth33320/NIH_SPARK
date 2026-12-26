@@ -30,3 +30,5 @@ rxnorm_*.zip
 Loinc_*.zip
 vocab.sqlite
 vocab.sqlite.building
+# Hand-annotation exports of real dbGaP variables (scripts/export_task1_annotation.py): local working files, never committed.
+spark-2026/annotation/

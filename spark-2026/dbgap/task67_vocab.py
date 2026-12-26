@@ -17,6 +17,7 @@ from common.local_llm import OfflineModelSuite
 from common.vocab_index import Candidate, VocabIndex
 from common.vocab_sources import LOINC, RXNORM, SNOMED, UMLS
 from dbgap.task67_normalize import DOMAIN_TO_VOCAB, route_semantic_type, synthesize_variable_context
+from dbgap.task67_query import clean_variable_query
 
 PREFERRED = (SNOMED, LOINC, RXNORM)
 CANDIDATES_PER_VOCAB = 30
@@ -68,10 +69,14 @@ def _score(cands: list[Candidate], query: str, suite: OfflineModelSuite, prior_v
 def variable_query(
     var_row: dict[str, Any], table_meta: dict[str, Any] | None = None, study_meta: dict[str, Any] | None = None
 ) -> tuple[str, str, str, str]:
-    """(query text, semantic domain, prior vocabulary, synthesized context) exactly as the mapper uses them."""
+    """
+    (query text, semantic domain, prior vocabulary, synthesized context) exactly as the mapper uses them. The query is the
+    CLEANED variable text (dbgap.task67_query: no variable codes, visit numbers, population qualifiers, form-label words
+    or ambiguous common words); it feeds both lexical retrieval and the neural re-scoring. Routing still reads the raw row.
+    """
     context = synthesize_variable_context(var_row, table_meta=table_meta, study_meta=study_meta)
     domain = route_semantic_type(var_row, context)
-    query = f"{var_row.get('name', '')} {var_row.get('description', '')}".strip()
+    query = clean_variable_query(str(var_row.get("name") or ""), str(var_row.get("description") or ""))
     return query, domain, DOMAIN_TO_VOCAB[domain], context
 
 
