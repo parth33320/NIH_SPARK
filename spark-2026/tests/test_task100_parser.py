@@ -172,11 +172,12 @@ class TestEndToEndOffline(unittest.TestCase):
         socket.socket = self._orig_socket  # type: ignore[misc]
 
     def _ask(self, text: str) -> list[str]:
-        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": text})
+        """Full matches only (min_partial_fraction=1.0): the studies that meet every requirement, in rank order."""
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": text}, min_partial_fraction=1.0)
         return [s["accession"] for s in res["studies"]]
 
     def test_adult_cancer_pembrolizumab(self) -> None:
-        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find dbGaP studies involving adult participants with cancer who received pembrolizumab."})
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find dbGaP studies involving adult participants with cancer who received pembrolizumab."}, min_partial_fraction=1.0)
         got = [s["accession"] for s in res["studies"]]
         # 100001 melanoma+pembrolizumab, numeric ages 30-80; 100007 carcinoma, drug only in a variable description;
         # 100008 same topic but NO numeric age data -> admitted on inference, ranked last. Excluded: 100003 (childhood leukemia,
@@ -190,7 +191,7 @@ class TestEndToEndOffline(unittest.TestCase):
 
     def test_strict_age_disables_the_text_inference(self) -> None:
         q = {"info_need_id": "q", "info_need": "Find dbGaP studies involving adult participants with cancer who received pembrolizumab."}
-        self.assertEqual([s["accession"] for s in evaluate_cohort_query(self.db, q, strict_age=True)["studies"]], ["phs100001.v1.p1", "phs100007.v1.p1"])
+        self.assertEqual([s["accession"] for s in evaluate_cohort_query(self.db, q, strict_age=True, min_partial_fraction=1.0)["studies"]], ["phs100001.v1.p1", "phs100007.v1.p1"])
 
     def test_pediatric_asthma_rna_seq(self) -> None:
         got = self._ask("Find pediatric asthma studies with RNA-Seq data.")
@@ -213,14 +214,17 @@ class TestEndToEndOffline(unittest.TestCase):
         out = self.root / "o.jsonl"
         run_task100(self.db, q, out)
         rows = {r["metadata"]["info_need_id"]: r["results"] for r in read_records(out)}
-        self.assertEqual(rows, {"n1": ["phs100004.v1.p1", "phs100009.v1.p1"], "n2": []})
-        run_task100(self.db, q, out, strict_age=True)
+        # ranked output: the two full matches first, then partial matches; n2 has no full match, so [] (FAQ no-result case)
+        self.assertEqual(rows["n1"][:2], ["phs100004.v1.p1", "phs100009.v1.p1"])
+        self.assertGreater(len(rows["n1"]), 2)
+        self.assertEqual(rows["n2"], [])
+        run_task100(self.db, q, out, strict_age=True, min_partial_fraction=1.0)
         self.assertEqual({r["metadata"]["info_need_id"]: r["results"] for r in read_records(out)}["n1"], ["phs100004.v1.p1"])
 
     def test_no_result_cap(self) -> None:
         # the FAQ sets no maximum list length: every qualifying study is returned. A non-primary condition may be a passing
         # mention (100011), which is allowed here but ranks last.
-        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find studies of patients with asthma and GRU consent."})
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find studies of patients with asthma and GRU consent."}, min_partial_fraction=1.0)
         self.assertEqual([s["accession"] for s in res["studies"]], [
             "phs100004.v1.p1", "phs100005.v1.p1", "phs100006.v1.p1", "phs100009.v1.p1", "phs100010.v1.p1", "phs100012.v1.p1", "phs100011.v1.p1"])
         capped = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find studies of patients with asthma."}, top_k=2)
@@ -232,6 +236,33 @@ class TestEndToEndOffline(unittest.TestCase):
         self.assertEqual(uncovered_tokens(parse_requirements(res["info_need"])), [])
         self.assertTrue(any("prior to treatment" in u["text"] for u in res["unverifiable"]))  # temporal clause reported, not dropped
         self.assertIn("topic", {p["type"] for p in res["predicates"]})
+    def test_ranks_full_matches_first_then_partials_by_requirements_met(self) -> None:
+        q = {"info_need_id": "q", "info_need": "Find pediatric asthma studies with RNA-Seq data."}  # 3 requirements
+        studies = evaluate_cohort_query(self.db, q)["studies"]
+        acc = [s["accession"] for s in studies]
+        self.assertEqual(acc[:2], ["phs100004.v1.p1", "phs100009.v1.p1"])  # the full matches, unchanged
+        matched = [s["matched"] for s in studies]
+        self.assertEqual(matched, sorted(matched, reverse=True))  # never a weaker match above a stronger one
+        self.assertTrue(all(s["total"] == 3 for s in studies))
+        self.assertTrue(all(s["matched"] >= 2 for s in studies))  # default cutoff: at least half of the requirements
+        by = {s["accession"]: s for s in studies}
+        # 100006: pediatric asthma but WGS, not RNA-Seq -> partial, and the unmet requirement is named
+        self.assertEqual((by["phs100006.v1.p1"]["matched"], by["phs100006.v1.p1"]["unmet"]), (2, ["RNA-Seq"]))
+        self.assertEqual([s["unmet"] for s in studies[:2]], [[], []])
+        self.assertNotIn("phs100001.v1.p1", by)  # melanoma, adult, WES: meets 0 of 3
+
+    def test_partial_cutoff_and_filter_mode(self) -> None:
+        q = {"info_need_id": "q", "info_need": "Find pediatric asthma studies with RNA-Seq data."}
+        self.assertEqual([s["accession"] for s in evaluate_cohort_query(self.db, q, min_partial_fraction=1.0)["studies"]],
+                         ["phs100004.v1.p1", "phs100009.v1.p1"])
+        loose = evaluate_cohort_query(self.db, q, min_partial_fraction=0.0)["studies"]
+        self.assertTrue(all(s["matched"] >= 1 for s in loose))  # a study meeting nothing is never returned
+        self.assertGreater(len(loose), len(evaluate_cohort_query(self.db, q)["studies"]))
+
+    def test_no_full_match_returns_empty_even_with_partials(self) -> None:
+        # pediatric + RNA-Seq studies exist (2 of 3), but none is about diabetes: FAQ no-result answer is []
+        self.assertEqual(evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find pediatric diabetes studies with RNA-Seq data."})["studies"], [])
+
     def test_secondary_condition_excludes_studies_where_it_is_the_main_disease(self) -> None:
         # every other asthma study has main_disease=Asthma; only the COVID-19 study mentions asthma as a related condition
         got = self._ask("Find studies in which asthma is a related or secondary condition rather than the main disease.")

@@ -149,7 +149,18 @@ class TestPhase1OfflineSuite(unittest.TestCase):
         self.assertEqual(counts["variables"], 4)
 
         out_path = self.root / "task67.jsonl"
-        run_task67(db_path=self.db_path, input_path=None, output_path=out_path, team_id="tm", submission_id="sb", allow_builtin_vocab=True)
+        in_path = self.root / "variables.jsonl"
+        write_records(in_path, [
+            {"metadata": {"team_id": "tm", "submission_id": "sb", "mapping_id": f"dbT1_{i:03d}"},
+             "source_variable": {"study_accession": "phs000111.v2.p1", "variable_accession": phv, "variable_name": name,
+                                 "variable_description": desc}}
+            for i, (phv, name, desc) in enumerate([
+                ("phv000333", "FBG_VAL", "Fasting blood glucose measurement"),
+                ("phv000334", "AGE_ENROLL", "Subject age at enrollment"),
+                ("phv000335", "GLUCOSE_BAD_UNIT", "Fasting blood glucose"),
+            ], start=1)
+        ])
+        run_task67(db_path=self.db_path, input_path=in_path, output_path=out_path, team_id="tm", submission_id="sb", allow_builtin_vocab=True)
         rows = {r["source_variable"]["variable_accession"]: r for r in read_records(out_path)}
 
         glucose = rows["phv000333"]
@@ -167,6 +178,15 @@ class TestPhase1OfflineSuite(unittest.TestCase):
         unmapped = rows["phv000335"]["mapping_targets"]
         self.assertEqual(unmapped["mapping_type"], "")
         self.assertEqual(unmapped["LOINC_targets"], [])
+
+    def test_task67_missing_input_is_an_error_not_a_whole_index_run(self) -> None:
+        build_dbgap_index(self.tar_path, self.db_path)
+        out_path = self.root / "t67.jsonl"
+        for missing in (None, self.root / "no_such_variables.jsonl"):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                run_task67(self.db_path, missing, out_path, allow_builtin_vocab=True)
+            self.assertIn("input variables file not found", str(ctx.exception))
+        self.assertFalse(out_path.exists())  # nothing written
 
     def test_task67_official_input_echoes_accessions_and_ont_none_flag(self) -> None:
         build_dbgap_index(self.tar_path, self.db_path)

@@ -136,18 +136,52 @@ def synthesize_variable_context(
     return " | ".join(p for p in parts if p)
 
 
-def route_semantic_type(var_row: dict[str, Any], synthesized_context: str) -> SemanticDomain:
-    """Step 2: Classify variable into lab_test | medication | condition | demographic."""
-    text = f"{var_row.get('name', '')} {var_row.get('description', '')} {synthesized_context}".lower()
+_DEMOGRAPHIC_WORDS = frozenset(
+    "age ages aged sex gender race races ethnicity ethnic ancestry birth birthdate birthplace dob yob".split()
+)
+_LAB_WORDS = frozenset("glucose cholesterol assay assays serum plasma biomarker biomarkers lab labs laboratory".split())
+_LAB_PHRASES = (("blood", "pressure"),)
+_MED_WORDS = frozenset(
+    "medication medications medicine medicines drug drugs statin statins metformin dose doses dosage dosing mg prescription "
+    "prescriptions prescribed rx therapy therapies".split()
+)
+_LAB_UNITS = frozenset({"mg/dl", "mmol/l", "mmhg", "iu/l", "ng/ml", "g/dl", "u/l"})
+# "age-related macular degeneration" / "age-related hearing loss" name a condition, not the participant's age.
+_NOT_AGE_AFTER = frozenset({"related", "dependent", "adjusted", "standardized", "specific"})
+
+
+def _route_tokens(text: str) -> list[str]:
+    """Whole-word tokens: lower-case, camelCase and snake_case split ("AGE_YRS" -> age yrs, "ImmunologicDisorder" -> immunologic disorder)."""
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])", " ", str(text or ""))
+    return re.findall(r"[a-z0-9]+", spaced.lower())
+
+
+def route_semantic_type(var_row: dict[str, Any], synthesized_context: str = "") -> SemanticDomain:
+    """
+    Step 2: Classify a variable into lab_test | medication | condition | demographic by WHOLE words of the variable's own
+    name, description and value labels. Substrings never count ("stage", "language", "dosage" contain "age"), and the
+    table / study text in `synthesized_context` is not used: a study title such as "Age-Related Eye Disease Study" says
+    nothing about one variable. `synthesized_context` is kept for signature compatibility.
+    """
+    codes = var_row.get("value_codes") or {}
+    if isinstance(codes, str):
+        try:
+            codes = json.loads(codes)
+        except json.JSONDecodeError:
+            codes = {}
+    labels = " ".join(str(v) for v in codes.values()) if isinstance(codes, dict) else ""
+    toks = _route_tokens(f"{var_row.get('name', '')} {var_row.get('description', '')} {labels}")
+    words = set(toks)
     units = str(var_row.get("units") or "").strip().lower()
 
-    if any(k in text for k in ("age", "sex", "gender", "race", "ethnicity", "ancestry", "birth")):
+    ages = [i for i, t in enumerate(toks) if t in {"age", "ages", "aged"}]
+    age_is_condition = bool(ages) and all(i + 1 < len(toks) and toks[i + 1] in _NOT_AGE_AFTER for i in ages)
+    if (words & _DEMOGRAPHIC_WORDS) - ({"age", "ages", "aged"} if age_is_condition else set()):
         return "demographic"
-    if units in {"mg/dl", "mmol/l", "mmhg", "iu/l", "ng/ml", "g/dl", "u/l"} or any(
-        k in text for k in ("glucose", "cholesterol", "assay", "serum", "plasma", "blood pressure", "biomarker", "lab")
-    ):
+    bigrams = set(zip(toks, toks[1:]))
+    if units in _LAB_UNITS or words & _LAB_WORDS or any(p in bigrams for p in _LAB_PHRASES):
         return "lab_test"
-    if any(k in text for k in ("medication", "drug", "statin", "metformin", "dose", "mg", "prescription", "rx", "therapy")):
+    if words & _MED_WORDS:
         return "medication"
     return "condition"
 
@@ -273,6 +307,13 @@ def run_task67(
     `vocab_path`; the 9-entry built-in list ONLY when `allow_builtin_vocab=True` (tests and dry runs). Otherwise it raises,
     because mapping against 9 concepts would silently produce wrong answers.
     """
+    # Task 1 maps exactly the submitted variables. Mapping the whole index (about 466k variables) instead would produce a
+    # submission with the wrong rows and run for hours, so a missing input file is an error, never a fallback.
+    if input_path is None or not Path(input_path).is_file():
+        raise FileNotFoundError(
+            f"Task 67 input variables file not found: {input_path!r}. Pass the official Task 1 JSONL (one record per variable "
+            "with metadata.mapping_id and source_variable) as --input; the whole index is never mapped by default."
+        )
     ont_none = env_flag(ENV_EMIT_ONT_NONE) if emit_ont_none is None else emit_ont_none
     suite = load_offline_llm()
     vocab_index = None
@@ -295,11 +336,7 @@ def run_task67(
     tables = {r["pht"]: dict(r) for r in conn.execute("SELECT * FROM tables_meta")}
     studies = {r["phs"]: dict(r) for r in conn.execute("SELECT * FROM studies")}
     db_vars = {r["phv"]: dict(r) for r in conn.execute("SELECT * FROM variables")}
-    from_input = bool(input_path and Path(input_path).exists())
-    if from_input:
-        target_vars = list(read_records(input_path, task_id=67))
-    else:
-        target_vars = [dict(v) for v in db_vars.values()]
+    target_vars = list(read_records(input_path, task_id=67))
 
     def _generate() -> Any:
         for idx, var in enumerate(target_vars, start=1):
@@ -314,9 +351,6 @@ def run_task67(
             var_row = {**db_row, **{k: v for k, v in var.items() if v not in (None, "")}}
             pht = str(var_row.get("pht") or "").lower()
             study_row = studies.get(base_accession(source["study_accession"]))
-            if not from_input and study_row is not None:
-                # Index-derived accession; unversioned only when the index has no version (never invented).
-                source["study_accession"] = study_row.get("accession") or study_row["phs"]
             if vocab_index is not None:
                 from dbgap.task67_vocab import normalize_variable_indexed
 

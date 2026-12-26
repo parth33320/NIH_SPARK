@@ -52,7 +52,7 @@ if task == "67":
     vars_in = in_dir / "variables.jsonl"
     run_task67(
         db_path=require_prebuilt_index(DBGAP_DB_NAME),
-        input_path=vars_in if vars_in.exists() else None,
+        input_path=vars_in,  # required: a missing file stops the run (the whole index is never mapped)
         output_path=out_dir / "task67_predictions.jsonl",
         vocab_path=in_dir / "ontologies.jsonl",
         vocab_db=require_prebuilt_index(VOCAB_DB_NAME),

@@ -214,14 +214,14 @@ class TestIngestStatsAndT100(unittest.TestCase):
                           {"metadata": {"team_id": "t", "submission_id": "s", "info_need_id": "adult_only", "info_need": "Find WGS studies of adults with lung adenocarcinoma."}},
                           {"metadata": {"team_id": "t", "submission_id": "s", "info_need_id": "age_20_30", "info_need": "Find WGS studies of patients with lung adenocarcinoma aged 20 to 30."}}])
         out = self.root / "o.jsonl"
-        run_task100(db, q, out)
+        run_task100(db, q, out, min_partial_fraction=1.0)  # full matches: what each need strictly asks for
         rows = {r["metadata"]["info_need_id"]: r["results"] for r in read_records(out)}
         # months-only pediatric study (1-5 yrs) and the study with no numeric age bounds are both excluded
         self.assertEqual(rows["dbT2_001"], ["phs001954.v2.p1"])
         # phs000600 has no numeric age data and nothing pediatric in its text: admitted as an INFERRED adult study and ranked
         # after the numerically verified phs001954. The months-only pediatric study (1-5 years) stays excluded.
         self.assertEqual(rows["adult_only"], ["phs001954.v2.p1", "phs000600.v1.p1"])
-        strict = evaluate_cohort_query(db, {"info_need_id": "s", "info_need": "Find WGS studies of adults with lung adenocarcinoma."}, strict_age=True)
+        strict = evaluate_cohort_query(db, {"info_need_id": "s", "info_need": "Find WGS studies of adults with lung adenocarcinoma."}, strict_age=True, min_partial_fraction=1.0)
         self.assertEqual([s["accession"] for s in strict["studies"]], ["phs001954.v2.p1"])
         self.assertEqual(rows["age_20_30"], [])  # real range is 32-85
 
