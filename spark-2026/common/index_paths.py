@@ -8,6 +8,7 @@ INDEX_DIR_ENV = "SPARK_INDEX_DIR"
 DEFAULT_INDEX_DIR = "/index"  # baked into the image (COPY index/ /index/) or mounted read-only at run time
 DBGAP_DB_NAME = "dbgap.sqlite"
 PUBMED_DB_NAME = "pubmed.sqlite"
+VOCAB_DB_NAME = "vocab.sqlite"  # SNOMED CT / LOINC / RxNorm / UMLS search index (derived from licensed downloads)
 BUILD_REPORT_NAME = "build_report.json"
 
 

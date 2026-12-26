@@ -18,9 +18,9 @@ _F = re.IGNORECASE
 # canonical assay / data type -> patterns (any match). Order is the output order.
 ASSAY_PATTERNS: dict[str, re.Pattern[str]] = {
     "WGS": re.compile(
-        r"\bwgs\b|wgs_markerset|whole[\s_-]+genom\w*|genome[\s_-]+sequenc\w*", _F),  # "whole genomic sequences" too
+        r"\bwgs\b|wgs_markerset|whole[\s_-]+genom\w*(?:[\s_-]+(?:sequenc\w*|seq\b))?|genome[\s_-]+sequenc\w*", _F),  # "whole genomic sequences" too
     "WXS": re.compile(
-        r"\bwxs\b|\bwes\b|wes_markerset|whole[\s_-]+exom\w*|exome[\s_-]+sequenc\w*", _F),
+        r"\bwxs\b|\bwes\b|wes_markerset|whole[\s_-]+exom\w*(?:[\s_-]+(?:sequenc\w*|seq\b))?|exome[\s_-]+sequenc\w*", _F),
     "RNA-Seq": re.compile(
         r"\brna[\s_-]*seq\b|rnaseq|rna[\s_-]+sequenc\w*|transcriptom\w*|seq_rna_expression|single[\s_-]+cell[\s_-]+rna|scrna", _F),
     "scRNA-Seq": re.compile(r"single[\s_-]+cell[\s_-]+rna|scrna|snrna|seq_rna_expression_sc", _F),
@@ -63,6 +63,12 @@ DESIGN_PATTERNS: dict[str, re.Pattern[str]] = {
 PLACEHOLDERS = {"", "not provided", "not applicable", "n/a", "none", "other"}
 
 
+def norm_text(text: str) -> str:
+    """Lower-case; possessives and apostrophes removed ("Alzheimer's" == "Alzheimer"); other punctuation to single spaces."""
+    t = re.sub(r"[\u2019'`]s\b", "", str(text).lower())
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", t).split())
+
+
 def extract_assay_terms(text: str) -> list[str]:
     """Canonical assay terms mentioned in `text` (a query, a term, a description)."""
     found = [canon for canon, pat in ASSAY_PATTERNS.items() if pat.search(text or "")]
@@ -89,6 +95,23 @@ def extract_design_terms(text: str, explicit_only: bool = True) -> list[str]:
         if pat.search(text or ""):
             found.append(canon)
     return found
+
+
+def assay_spans(text: str) -> list[tuple[int, int]]:
+    """Character spans of every assay phrase in `text` (so a caller can tell which words a modality predicate consumed)."""
+    return [m.span() for pat in ASSAY_PATTERNS.values() for m in pat.finditer(text or "")]
+
+
+def design_spans(text: str, explicit_only: bool = True) -> list[tuple[int, int]]:
+    """Character spans of every explicit study-design phrase in `text`."""
+    spans: list[tuple[int, int]] = []
+    for canon, pat in DESIGN_PATTERNS.items():
+        if canon in _QUERY_DESIGN_EXCLUDED:
+            continue
+        if canon == "Cohort" and explicit_only:
+            pat = re.compile(r"\bcohort[\s_-]+stud\w*", re.IGNORECASE)
+        spans.extend(m.span() for m in pat.finditer(text or ""))
+    return spans
 
 
 def canonical_assay(term: str) -> str | None:

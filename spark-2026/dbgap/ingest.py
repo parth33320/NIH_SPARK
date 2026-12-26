@@ -77,7 +77,8 @@ def init_dbgap_sqlite(db_path: str | Path) -> sqlite3.Connection:
             accession TEXT,           -- versioned 'phsNNNNNN.vN.pM', NULL when unknown (see ingest_flags)
             main_disease TEXT,
             design_terms TEXT,        -- JSON list: Interventional, Observational, Cohort, ... (study design)
-            other_terms TEXT          -- JSON list: unmapped term values kept verbatim
+            other_terms TEXT,         -- JSON list: unmapped term values kept verbatim
+            search_text TEXT          -- title, description, main disease, MeSH disease names, genotype platform, population: what Task 100 reads
         );  -- `modalities` holds canonical ASSAY terms only: WGS, WXS, RNA-Seq, SNP, ...
         CREATE TABLE IF NOT EXISTS tables_meta (
             pht TEXT PRIMARY KEY,
@@ -278,9 +279,9 @@ def build_dbgap_index(
             raw = {k: f[k] for k in _STUDY_RAW_FIELDS if k in f} if "fields" in rec else dict(rec)
             cur.execute(
                 "INSERT OR REPLACE INTO studies (phs, title, description, consent_codes, modalities, raw_json, accession, "
-                "main_disease, design_terms, other_terms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "main_disease, design_terms, other_terms, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (phs, title, desc, json.dumps(consents), json.dumps(modalities), json.dumps(raw), versioned,
-                 main_disease, json.dumps(design_terms), json.dumps(other_terms)),
+                 main_disease, json.dumps(design_terms), json.dumps(other_terms), _study_search_text(g, title, desc, main_disease)),
             )
             counts["studies"] += 1
             if counts["studies"] % progress_every == 0:
@@ -349,6 +350,34 @@ def build_dbgap_index(
     return counts
 
 
+_SEARCH_FIELDS = ("disease_mesh_name", "genotype_platform", "all_population", "study_population", "study_design", "study_type", "sample_use")
+
+
+def _study_search_text(g: dict[str, Any], title: str, desc: str, main_disease: str) -> str:
+    """
+    Everything a requirement may legitimately be matched against at study level. Adds what the JSON carries beyond the title
+    and description: every related MeSH disease name (not only the main disease), the genotype platform ("Affymetrix ...")
+    and the population. Placeholder values ("Not Provided") are dropped, repeats are removed case-insensitively.
+    """
+    parts = [title, desc, main_disease]
+    for key in _SEARCH_FIELDS:
+        value = g.get(key)
+        if isinstance(value, str) and value.strip().startswith("["):  # lists are serialised as "['a', 'b']" in some fields
+            try:
+                value = [x.strip(" '\"") for x in value.strip("[]").split("', '")]
+            except Exception:  # noqa: BLE001
+                pass
+        parts.extend(_as_list(value))
+    seen: set[str] = set()
+    out = []
+    for part in parts:
+        key = part.lower()
+        if part and key not in seen:
+            seen.add(key)
+            out.append(part)
+    return " | ".join(out)
+
+
 def _populate_fts(conn: sqlite3.Connection) -> None:
     """
     Fill the FTS5 tables ONCE from the (already de-duplicated) base tables. Clearing first makes a rebuild idempotent.
@@ -360,7 +389,7 @@ def _populate_fts(conn: sqlite3.Connection) -> None:
     cur.execute(
         "INSERT INTO fts_studies (phs, content) SELECT phs, phs || ' ' || COALESCE(title, '') || ' ' || COALESCE(description, '') "
         "|| ' ' || COALESCE(main_disease, '') || ' ' || COALESCE(consent_codes, '') || ' ' || COALESCE(modalities, '') "
-        "|| ' ' || COALESCE(design_terms, '') FROM studies"
+        "|| ' ' || COALESCE(design_terms, '') || ' ' || COALESCE(search_text, '') FROM studies"
     )
     cur.execute("INSERT INTO fts_studies (phs, content) SELECT phs, text_content FROM documents WHERE phs <> ''")
     cur.execute("INSERT INTO fts_variables (phv, phs, content) SELECT phv, phs, synthesized_text FROM variables")

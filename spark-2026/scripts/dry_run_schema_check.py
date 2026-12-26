@@ -43,6 +43,8 @@ def run_all_dry_runs() -> None:
                 "description": "Whole genome sequencing of adults with type 2 diabetes.",
                 "consent_codes": ["GRU"],
                 "modalities": ["WGS"],
+                "study_version": 1,  # real records carry a version; Task 100 never invents one
+                "study_pset_number": 1,
             })
             _add_json(tf, "phs000001/phv000001.json", {
                 "record_type": "phv",
@@ -87,7 +89,7 @@ def run_all_dry_runs() -> None:
             },
         ])
         out67 = out_dir / "task67.jsonl"
-        run_task67(dbgap_db, vars_in, out67)
+        run_task67(dbgap_db, vars_in, out67, allow_builtin_vocab=True)
         rows67 = list(read_records(out67))
         assert rows67[0]["mapping_targets"]["LOINC_targets"] == ["2339-0 | Glucose [Mass/volume] in Blood"], f"Unexpected Task 67 row: {rows67}"
         assert set(rows67[0]) == {"metadata", "source_variable", "mapping_targets"}

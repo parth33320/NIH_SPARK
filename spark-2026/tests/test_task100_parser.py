@@ -11,6 +11,7 @@ from pathlib import Path
 import dbgap.task100_feasibility as t100
 from common.io_adapters import read_records, write_records
 from dbgap.ingest import build_dbgap_index
+from dbgap.task100_requirements import parse_requirements, uncovered_tokens
 from dbgap.task100_feasibility import evaluate_cohort_query, parse_cohort_query, run_task100
 
 
@@ -225,6 +226,60 @@ class TestEndToEndOffline(unittest.TestCase):
         capped = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find studies of patients with asthma."}, top_k=2)
         self.assertEqual(len(capped["studies"]), 2)
 
+
+    def test_every_requirement_is_kept_or_reported(self) -> None:
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find adult studies of melanoma with immunotherapy response data prior to treatment."})
+        self.assertEqual(uncovered_tokens(parse_requirements(res["info_need"])), [])
+        self.assertTrue(any("prior to treatment" in u["text"] for u in res["unverifiable"]))  # temporal clause reported, not dropped
+        self.assertIn("topic", {p["type"] for p in res["predicates"]})
+    def test_secondary_condition_excludes_studies_where_it_is_the_main_disease(self) -> None:
+        # every other asthma study has main_disease=Asthma; only the COVID-19 study mentions asthma as a related condition
+        got = self._ask("Find studies in which asthma is a related or secondary condition rather than the main disease.")
+        self.assertEqual(got, ["phs100011.v1.p1"])
+
+    def test_vendor_topic_matches_its_product_names(self) -> None:
+        from dbgap.task100_requirements import topic_evidence
+
+        class View:
+            modalities: set[str] = set()
+            search = "genotype platform axiom gw lat"
+            variable_blobs: list = []
+
+        self.assertIsNotNone(topic_evidence({"value": "affymetrix"}, View()))
+        self.assertIsNone(topic_evidence({"value": "illumina"}, View()))
+
+    def test_topic_is_required_and_unsatisfiable_topic_is_relaxed(self) -> None:
+        # "airway" is evidenced by some asthma studies, so it filters; "zzqx" is evidenced by none, so it is relaxed and reported
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find adult patients with asthma and zzqx titers."})
+        self.assertEqual(res["relaxed"], ["zzqx titers"])
+        self.assertTrue(res["studies"])
+        res = evaluate_cohort_query(self.db, {"info_need_id": "q", "info_need": "Find patients with asthma and airway expression."})
+        self.assertEqual(res["relaxed"], [])
+
+
+class TestRequirementParsing(unittest.TestCase):
+    OFFICIAL = [
+        "Find dbGaP studies involving adult participants with lung adenocarcinoma as the primary disease, where participant-level data include a history of smoking or smoking exposure and whole genomic sequences.",
+        "Which dbGaP studies are focused on participants with system lupus erythematosus (SLE) and also have information about serum antinuclear antibody (ANA) titers?",
+    ]
+
+    def test_no_official_query_leaves_uncovered_words(self) -> None:
+        for q in self.OFFICIAL:
+            self.assertEqual(uncovered_tokens(parse_requirements(q)), [], q)
+
+    def test_extra_requirements_become_topics(self) -> None:
+        topics = [p["value"] for p in parse_requirements(self.OFFICIAL[1]).predicates if p["type"] == "topic"]
+        self.assertIn("serum antinuclear antibody titers", topics)
+
+    def test_age_group_word_beside_numbers_is_not_a_topic(self) -> None:
+        r = parse_requirements("Find RNA-seq studies of pediatric patients aged 3 to 7.")
+        self.assertEqual([p["type"] for p in r.predicates], ["age", "modality"])
+        self.assertEqual(uncovered_tokens(r), [])
+
+    def test_apostrophe_and_childbearing(self) -> None:
+        from common.dbgap_terms import norm_text
+        self.assertEqual(norm_text("Alzheimer's disease"), norm_text("Alzheimer disease"))
+        self.assertFalse(any(p["type"] == "age" for p in parse_cohort_query("Find studies of women of child-bearing potential with asthma.")))
 
 if __name__ == "__main__":
     unittest.main()

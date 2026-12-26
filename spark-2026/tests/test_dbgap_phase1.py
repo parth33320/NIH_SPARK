@@ -149,7 +149,7 @@ class TestPhase1OfflineSuite(unittest.TestCase):
         self.assertEqual(counts["variables"], 4)
 
         out_path = self.root / "task67.jsonl"
-        run_task67(db_path=self.db_path, input_path=None, output_path=out_path, team_id="tm", submission_id="sb")
+        run_task67(db_path=self.db_path, input_path=None, output_path=out_path, team_id="tm", submission_id="sb", allow_builtin_vocab=True)
         rows = {r["source_variable"]["variable_accession"]: r for r in read_records(out_path)}
 
         glucose = rows["phv000333"]
@@ -196,14 +196,14 @@ class TestPhase1OfflineSuite(unittest.TestCase):
             ],
         )
         out_path = self.root / "t67.jsonl"
-        run_task67(self.db_path, in_path, out_path)
+        run_task67(self.db_path, in_path, out_path, allow_builtin_vocab=True)
         first, second = list(read_records(out_path))
         self.assertEqual(first["metadata"]["mapping_id"], "dbT1_001")
         self.assertEqual(first["source_variable"]["variable_accession"], "phv000333.v1.p1")  # echoed verbatim
         self.assertEqual(first["mapping_targets"]["LOINC_targets"], ["2339-0 | Glucose [Mass/volume] in Blood"])
         self.assertEqual(second["mapping_targets"]["mapping_type"], "")  # kg is incompatible with every LOINC glucose entry
 
-        run_task67(self.db_path, in_path, out_path, emit_ont_none=True)
+        run_task67(self.db_path, in_path, out_path, emit_ont_none=True, allow_builtin_vocab=True)
         flagged = list(read_records(out_path))
         self.assertEqual(flagged[1]["mapping_targets"], {"ONT_NONE": []})
         self.assertEqual(flagged[0]["mapping_targets"]["mapping_type"], "exact")

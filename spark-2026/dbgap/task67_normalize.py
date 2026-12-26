@@ -263,11 +263,33 @@ def run_task67(
     team_id: str | None = None,
     submission_id: str | None = None,
     emit_ont_none: bool | None = None,
+    vocab_db: str | Path | None = None,
+    allow_builtin_vocab: bool = False,
 ) -> int:
-    """Writes official Task 67 rows. `emit_ont_none` defaults to the SPARK_EMIT_ONT_NONE env flag (off)."""
+    """
+    Writes official Task 67 rows. `emit_ont_none` defaults to the SPARK_EMIT_ONT_NONE env flag (off).
+
+    Vocabulary source, in order: `vocab_db` (the prebuilt vocab.sqlite: SNOMED CT / LOINC / RxNorm / UMLS); a JSONL list at
+    `vocab_path`; the 9-entry built-in list ONLY when `allow_builtin_vocab=True` (tests and dry runs). Otherwise it raises,
+    because mapping against 9 concepts would silently produce wrong answers.
+    """
     ont_none = env_flag(ENV_EMIT_ONT_NONE) if emit_ont_none is None else emit_ont_none
     suite = load_offline_llm()
-    vocab = load_vocab_index(vocab_path)
+    vocab_index = None
+    vocab: list[dict[str, Any]] = []
+    if vocab_db is not None and Path(vocab_db).is_file():
+        from common.vocab_index import VocabIndex
+
+        vocab_index = VocabIndex(vocab_db)
+    elif vocab_path and Path(vocab_path).exists():
+        vocab = load_vocab_index(vocab_path)
+    elif allow_builtin_vocab:
+        vocab = DEFAULT_VOCAB_INDEX
+    else:
+        raise FileNotFoundError(
+            "Task 67 needs a terminology index (vocab.sqlite). Build it once from the licensed SNOMED CT / LOINC / RxNorm / UMLS "
+            "downloads with `python -m scripts.build_vocab_index` (see README_VOCAB.md). The 9-concept built-in list is for tests only."
+        )
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     tables = {r["pht"]: dict(r) for r in conn.execute("SELECT * FROM tables_meta")}
@@ -295,13 +317,18 @@ def run_task67(
             if not from_input and study_row is not None:
                 # Index-derived accession; unversioned only when the index has no version (never invented).
                 source["study_accession"] = study_row.get("accession") or study_row["phs"]
-            result = normalize_variable(
-                var_row,
-                vocab_index=vocab,
-                table_meta=tables.get(pht),
-                study_meta=study_row,
-                suite=suite,
-            )
+            if vocab_index is not None:
+                from dbgap.task67_vocab import normalize_variable_indexed
+
+                result = normalize_variable_indexed(var_row, vocab_index, suite, table_meta=tables.get(pht), study_meta=study_row)
+            else:
+                result = normalize_variable(
+                    var_row,
+                    vocab_index=vocab,
+                    table_meta=tables.get(pht),
+                    study_meta=study_row,
+                    suite=suite,
+                )
             team, sub = resolve_metadata(var, team_id, submission_id)
             yield build_task67_record(
                 team_id=team,
@@ -316,5 +343,7 @@ def run_task67(
     serializer = build_output_serializer(with_ont_none(TASK_SCHEMA_SPECS[67], ont_none))
     written = write_records(output_path, _generate(), serializer=serializer)
     conn.close()
+    if vocab_index is not None:
+        vocab_index.close()
     logger.info("Task 67 wrote %d variable mappings to %s", written, output_path)
     return written

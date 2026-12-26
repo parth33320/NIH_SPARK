@@ -41,7 +41,7 @@ mkdir -p "$OUTPUT_DIR"
 python3 - "$TASK" "$INPUT_DIR" "$OUTPUT_DIR" <<'PY'
 import sys
 from pathlib import Path
-from common.index_paths import DBGAP_DB_NAME, PUBMED_DB_NAME, require_prebuilt_index
+from common.index_paths import DBGAP_DB_NAME, PUBMED_DB_NAME, VOCAB_DB_NAME, require_prebuilt_index
 from dbgap.task67_normalize import run_task67
 from dbgap.task100_feasibility import run_task100
 from pubmed.task166_provenance import run_task166
@@ -55,6 +55,7 @@ if task == "67":
         input_path=vars_in if vars_in.exists() else None,
         output_path=out_dir / "task67_predictions.jsonl",
         vocab_path=in_dir / "ontologies.jsonl",
+        vocab_db=require_prebuilt_index(VOCAB_DB_NAME),
     )
 elif task == "100":
     run_task100(
