@@ -4,23 +4,22 @@ metrics: [GNF1, GNP, CCA]
 model:
   backend: real
   models_dir: /models
-  reranker_id: cross-encoder/ms-marco-MiniLM-L-6-v2
-  nli_id: cross-encoder/nli-deberta-v3-xsmall
+  embedder_id: bge-small-en-v1.5   # toggle: bge-small-en-v1.5 | pubmedbert-base-embeddings (env SPARK_EMBEDDER wins)
+  reranker_id: ms-marco-MiniLM-L6-v2
+  nli_id: nli-deberta-v3-xsmall
 io:
-  input_format: jsonl          # TODO(DEC30): Update to official query file format
-  output_format: jsonl         # TODO(DEC30): Update to official submission format
+  input_format: jsonl          # official sample: one JSON object per line
+  output_format: jsonl
   queries_file: queries.jsonl
   output_file: task199_predictions.jsonl
-  exact_output_keys: [response_str, sentences, references]
   schema_mapping:
-    # TODO(DEC30): Confirm query input field names and whether query_id is emitted
+    # Official row: {metadata{...}, response_str, sentences[{sentenceN:{text,supported_citations}}], references[{reference_id,ref_excerpt,record_id}]}
+    input_flatten: [metadata]
     input_map:
-      id: query_id
-      text: query
-    output_map:
-      response_str: response_str
-      sentences: sentences
-      references: references
+      request: info_need           # reader accepts `request` as a fallback for `info_need`
+    output_keys: [metadata, response_str, sentences, references]
+    unanswerable_keys: [metadata, response_str]   # response_str == "Unanswerable"
+    record_id_format: "PMID: <id> (abstract excerpt) | PMCID: PMC<id> (full-text excerpt)"
 db_path: /tmp/spark_work/pubmed.sqlite
 pmcids_file: Challenge_PMCIDs.txt
 entailment_threshold: 0.65

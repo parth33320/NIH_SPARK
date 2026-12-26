@@ -1,0 +1,8 @@
+# Runtime dependencies of the offline model backend (versions this code was developed and smoke-tested with).
+# CPU-only torch wheel; nothing here is needed to import the mock backend or to run the unit tests.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0
+transformers==5.27.1
+safetensors==0.8.0
+numpy>=2.0
+pyyaml>=6.0

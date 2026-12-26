@@ -2,125 +2,137 @@ from __future__ import annotations
 
 import csv
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal
 
+from common.submission_schema import (
+    TASK67_KEYS,
+    TASK100_KEYS,
+    TASK166_KEYS,
+    TASK199_KEYS,
+    SchemaValidationError,
+    validate_task67,
+    validate_task100,
+    validate_task166,
+    validate_task199,
+)
+
 FormatType = Literal["jsonl", "json", "csv", "tsv"]
 
-
-class SchemaValidationError(ValueError):
-    """Raised when an input or output record violates required task schema rules."""
+__all__ = [
+    "SchemaValidationError",
+    "TaskSchemaSpec",
+    "TASK_SCHEMA_SPECS",
+    "with_ont_none",
+    "build_input_normalizer",
+    "build_output_serializer",
+    "detect_format",
+    "read_records",
+    "write_records",
+]
 
 
 @dataclass(frozen=True)
 class TaskSchemaSpec:
     """
-    Declarative field-mapping and validation contract per task.
-    TODO(DEC30): Update `input_map`, `output_map`, and `required_output_keys`
-    once NLM publishes the official Dec 30, 2026 task schemas.
+    Declarative field-mapping and validation contract per task, matching the official
+    NIH SPARK sample-submission JSONL schemas (see `common.submission_schema`).
     """
 
     task_id: int
-    # Maps external_column_name -> internal_canonical_key
+    # Maps external_column_name -> internal_canonical_key (applied when the internal key is absent/blank)
     input_map: dict[str, str] = field(default_factory=dict)
     required_input_keys: tuple[str, ...] = ()
-    # Maps internal_canonical_key -> external_output_key
+    # Nested input objects whose keys are hoisted to the top level before `input_map` is applied
+    input_flatten: tuple[str, ...] = ()
+    # Optional internal_key -> external_key renames for output rows (empty = pass-through)
     output_map: dict[str, str] = field(default_factory=dict)
     required_output_keys: tuple[str, ...] = ()
-    # Strict exact-key whitelist (when set, extra keys are stripped or rejected)
+    # Allowed top-level output keys, emitted in this order; any other key is rejected
     exact_output_keys: tuple[str, ...] | None = None
-    # Key holding list predictions that may legitimately be [] (Task 100 abstention)
+    # Keys holding list predictions that may legitimately be [] (abstention / no qualifying study)
     allow_empty_list_keys: tuple[str, ...] = ()
+    # Task-specific deep validator for the official row
+    output_validator: Callable[["TaskSchemaSpec", dict[str, Any]], None] | None = None
+    # Task 67 only: allow the ONT_NONE mapping_targets structure (off until NLM's validator confirms it)
+    emit_ont_none: bool = False
 
 
-# Default schema specs aligned with current internal pipelines; swap in one place on Dec 30.
+# PM/PMC readers accept `request` as a fallback for `info_need` (seen in the official T1 sample).
+_NEED_INPUT_MAP = {"request": "info_need"}
+
 TASK_SCHEMA_SPECS: dict[int, TaskSchemaSpec] = {
     67: TaskSchemaSpec(
         task_id=67,
+        input_flatten=("metadata", "source_variable"),
         input_map={
-            # TODO(DEC30): Map official Task 67 variable ID / description columns here
-            "variable_id": "phv",
-            "table_id": "pht",
-            "study_id": "phs",
+            "study_accession": "phs",
+            "variable_accession": "phv",  # may be "" and may be unversioned
+            "variable_name": "name",
+            "variable_description": "description",
         },
-        required_input_keys=("phv",),
-        output_map={
-            # TODO(DEC30): Map internal keys to official Task 67 output field names
-            "phv": "phv",
-            "semantic_domain": "semantic_domain",
-            "target_vocabulary": "target_vocabulary",
-            "mapped_code": "mapped_code",
-            "mapped_label": "mapped_label",
-            "confidence": "confidence",
-            "synthesized_context": "synthesized_context",
-        },
-        required_output_keys=("phv", "mapped_code"),
+        required_input_keys=("phs", "name"),
+        required_output_keys=TASK67_KEYS,
+        exact_output_keys=TASK67_KEYS,
+        output_validator=lambda spec, rec: validate_task67(rec, emit_ont_none=spec.emit_ont_none),
     ),
     100: TaskSchemaSpec(
         task_id=100,
-        input_map={
-            # TODO(DEC30): Map official Task 100 query ID / prompt columns here
-            "id": "query_id",
-            "text": "query",
-        },
-        required_input_keys=("query_id", "query"),
-        output_map={
-            # TODO(DEC30): Map internal keys to official Task 100 output field names
-            "query_id": "query_id",
-            "studies": "studies",
-        },
-        required_output_keys=("query_id", "studies"),
-        # Calibrated abstention: empty list [] is valid when zero studies satisfy constraints
-        allow_empty_list_keys=("studies",),
+        input_flatten=("metadata",),
+        input_map=dict(_NEED_INPUT_MAP),
+        required_input_keys=("info_need_id", "info_need"),
+        required_output_keys=TASK100_KEYS,
+        exact_output_keys=TASK100_KEYS,
+        allow_empty_list_keys=("results",),  # [] when no study qualifies
+        output_validator=lambda spec, rec: validate_task100(rec),
     ),
     166: TaskSchemaSpec(
         task_id=166,
-        input_map={
-            # TODO(DEC30): Map official Task 166 query ID / prompt columns here
-            "id": "query_id",
-            "text": "query",
-        },
-        required_input_keys=("query_id", "query"),
-        output_map={
-            # TODO(DEC30): Map internal keys to official Task 166 output field names
-            "query_id": "query_id",
-            "ranked_pmcids": "ranked_pmcids",
-            "ranked_pmids": "ranked_pmids",
-        },
-        required_output_keys=("query_id", "ranked_pmcids"),
+        input_flatten=("metadata",),
+        input_map=dict(_NEED_INPUT_MAP),
+        required_input_keys=("info_need_id", "info_need"),
+        required_output_keys=TASK166_KEYS,
+        exact_output_keys=TASK166_KEYS,
+        allow_empty_list_keys=("response",),  # [] for unanswerable
+        output_validator=lambda spec, rec: validate_task166(rec),
     ),
     199: TaskSchemaSpec(
         task_id=199,
-        input_map={
-            # TODO(DEC30): Map official Task 199 query ID / prompt columns here
-            "id": "query_id",
-            "text": "query",
-        },
-        required_input_keys=("query_id", "query"),
-        output_map={
-            # TODO(DEC30): Confirm whether query_id is included alongside the 3 mandatory keys
-            "response_str": "response_str",
-            "sentences": "sentences",
-            "references": "references",
-        },
-        required_output_keys=("response_str", "sentences", "references"),
-        # Enforces exact JSONL keys for Task 199 output rows
-        exact_output_keys=("response_str", "sentences", "references"),
+        input_flatten=("metadata",),
+        input_map=dict(_NEED_INPUT_MAP),
+        required_input_keys=("info_need_id", "info_need"),
+        # "Unanswerable" rows carry only metadata + response_str (SOP 2.2); validator enforces which shape.
+        required_output_keys=("metadata", "response_str"),
+        exact_output_keys=TASK199_KEYS,
+        allow_empty_list_keys=("sentences", "references"),
+        output_validator=lambda spec, rec: validate_task199(rec),
     ),
 }
 
+def with_ont_none(spec: TaskSchemaSpec, enabled: bool) -> TaskSchemaSpec:
+    """Copy of `spec` with the ONT_NONE flag set (Task 67)."""
+    return replace(spec, emit_ont_none=enabled)
+
 
 def build_input_normalizer(spec: TaskSchemaSpec) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Translates external input fields to canonical internal keys and validates presence."""
+    """Hoists nested input objects, maps external names to canonical keys, validates presence."""
+
+    def _blank(v: Any) -> bool:
+        return v is None or str(v).strip() == ""
 
     def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = dict(raw)
+        for nested_key in spec.input_flatten:
+            nested = raw.get(nested_key)
+            if isinstance(nested, dict):
+                for k, v in nested.items():
+                    out.setdefault(k, v)
         for ext_key, int_key in spec.input_map.items():
-            if ext_key in raw and int_key not in out:
-                out[int_key] = raw[ext_key]
+            if ext_key in out and (int_key not in out or (_blank(out[int_key]) and not _blank(out[ext_key]))):
+                out[int_key] = out[ext_key]
         for req in spec.required_input_keys:
-            if req not in out or out[req] is None or str(out[req]).strip() == "":
+            if _blank(out.get(req)):
                 raise SchemaValidationError(
                     f"Task {spec.task_id} input record missing required field '{req}': {raw}"
                 )
@@ -130,45 +142,27 @@ def build_input_normalizer(spec: TaskSchemaSpec) -> Callable[[dict[str, Any]], d
 
 
 def build_output_serializer(spec: TaskSchemaSpec) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Maps internal keys to external output schema and enforces strict key/type contracts."""
+    """Enforces the exact official output schema (keys, order, types) for one task."""
 
     def _serialize(rec: dict[str, Any]) -> dict[str, Any]:
-        if spec.output_map:
-            mapped: dict[str, Any] = {}
-            for int_key, ext_key in spec.output_map.items():
-                if int_key in rec:
-                    mapped[ext_key] = rec[int_key]
-        else:
-            mapped = dict(rec)
-
+        mapped = {spec.output_map.get(k, k): v for k, v in rec.items()} if spec.output_map else dict(rec)
         for req in spec.required_output_keys:
             if req not in mapped:
                 raise SchemaValidationError(
-                    f"Task {spec.task_id} output record missing required key '{req}': {mapped}"
+                    f"Task {spec.task_id} output record missing required key '{req}': {sorted(mapped)}"
                 )
-
         for list_key in spec.allow_empty_list_keys:
             if list_key in mapped and not isinstance(mapped[list_key], list):
                 raise SchemaValidationError(
                     f"Task {spec.task_id} field '{list_key}' must be a list (got {type(mapped[list_key]).__name__})"
                 )
-
         if spec.exact_output_keys is not None:
-            expected = set(spec.exact_output_keys)
-            filtered = {k: mapped[k] for k in spec.exact_output_keys if k in mapped}
-            if set(filtered.keys()) != expected:
-                missing = sorted(expected - set(filtered.keys()))
-                raise SchemaValidationError(
-                    f"Task {spec.task_id} exact schema mismatch; missing keys: {missing}"
-                )
-            if not isinstance(filtered.get("response_str"), str):
-                raise SchemaValidationError("Task 199 'response_str' must be a string")
-            if not isinstance(filtered.get("sentences"), list):
-                raise SchemaValidationError("Task 199 'sentences' must be a list")
-            if not isinstance(filtered.get("references"), list):
-                raise SchemaValidationError("Task 199 'references' must be a list")
-            return filtered
-
+            extra = sorted(set(mapped) - set(spec.exact_output_keys))
+            if extra:
+                raise SchemaValidationError(f"Task {spec.task_id} unexpected output keys: {extra}")
+            mapped = {k: mapped[k] for k in spec.exact_output_keys if k in mapped}
+        if spec.output_validator is not None:
+            spec.output_validator(spec, mapped)
         return mapped
 
     return _serialize

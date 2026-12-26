@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# prebuilt indexes (built with scripts/build_indexes.py)
+spark-2026/index/
+spark-2026/models/
+models/

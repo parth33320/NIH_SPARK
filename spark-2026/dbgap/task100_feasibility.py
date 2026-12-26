@@ -1,151 +1,374 @@
+"""
+Task 100 (dbGaP cohort feasibility): deterministic, fully offline.
+
+`parse_cohort_query` turns an information need into atomic hard predicates with regular expressions and the
+shared vocabulary in `common.dbgap_terms`. No LLM, no model weights, no network. A study is returned only when
+it satisfies EVERY predicate, with evidence from the index (study text, assay terms, consent groups, variable
+descriptions / value distributions, and real age ranges normalised to years).
+
+Predicate types: age, modality (assay), design (study design), consent, condition (disease / history of X),
+medication (treatment).
+"""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+from common.dbgap_terms import canonical_assay, extract_assay_terms, extract_design_terms, unit_to_years_factor
 from common.io_adapters import read_records, write_records
-from common.local_llm import OfflineLLMBackend, load_offline_llm
 from common.logging_utils import get_logger
+from common.submission_schema import VERSIONED_PHS_RE, build_task100_record, resolve_metadata
 
 logger = get_logger("dbgap.task100")
+
+# --------------------------------------------------------------------------- #
+# Query parser
+# --------------------------------------------------------------------------- #
+_NUM = r"(\d{1,3}(?:\.\d+)?)"
+_UNIT = r"(years?|yrs?|months?|mos?|weeks?|wks?|days?)"
+_DASH = r"(?:to|and|-|\u2013|\u2014|through)"
+
+_AGE_RANGE_RES = (
+    re.compile(rf"\bage[sd]?\s*(?:between|from)?\s*{_NUM}\s*{_DASH}\s*{_NUM}\s*(?:{_UNIT})?(?:\s*(?:old|of age))?"),
+    re.compile(rf"\bbetween\s+{_NUM}\s+and\s+{_NUM}\s*{_UNIT}(?:\s*(?:old|of age))?"),
+    re.compile(rf"\b{_NUM}\s*{_DASH}\s*{_NUM}\s*{_UNIT}\s*(?:old|of age)"),
+)
+_AGE_MIN_RE = re.compile(
+    rf"(\bage[sd]?\s*)?(?:>=|\u2265|>|over|older than|above|greater than|at least|more than|minimum age of)\s*{_NUM}\s*(?:{_UNIT})?(?:\s*(?:old|of age))?"
+)
+_AGE_MAX_RE = re.compile(
+    rf"(\bage[sd]?\s*)?(?:<=|\u2264|<|under|younger than|below|less than|at most|up to|maximum age of)\s*{_NUM}\s*(?:{_UNIT})?(?:\s*(?:old|of age))?"
+)
+# (pattern, min_years, max_years); first match wins. "Under 18" style bounds use 17.99 so an 18.0 minimum is excluded.
+_AGE_GROUPS: tuple[tuple[re.Pattern[str], float | None, float | None, str], ...] = (
+    (re.compile(r"\b(?:older adults?|elderly|geriatric|seniors?|aged)\b(?!\s*\d)"), 65.0, None, "elderly"),
+    (re.compile(r"\b(?:newborns?|neonat\w*)\b"), None, 0.08, "pediatric"),
+    (re.compile(r"\binfants?\b"), None, 2.0, "pediatric"),
+    (re.compile(r"\badolescen\w*|\bteen\w*"), 12.0, 17.99, "pediatric"),
+    (re.compile(r"\b(?:pediatric|paediatric|children|child|childhood|kids?|juvenile)\b"), None, 17.99, "pediatric"),
+    (re.compile(r"\badults?\b(?![\s-]*onset)"), 18.0, None, "adult"),
+)
+# Study-text evidence used ONLY when a study has no numeric age data (see verify_study_against_predicates).
+_GROUP_TEXT_RES = {
+    "pediatric": re.compile(r"\b(?:child|children|childhood|pediatric|paediatric|infants?|neonat\w*|newborns?|adolescen\w*|juvenile|youth|teen\w*)\b"),
+    "adult": re.compile(r"\badults?\b"),
+    "elderly": re.compile(r"\b(?:elderly|older adults?|geriatric|seniors?)\b"),
+}
+_PEOPLE_BEFORE_RE = re.compile(r"(?:adults?|patients?|people|participants?|individuals?|persons?|women|men|subjects?|children)\s*$")
+_COUNT_NOUN_AFTER_RE = re.compile(r"\s*(?:participants?|patients?|subjects?|individuals?|people|studies|samples|variables|cases)\b")
+_CONSENT = (
+    (re.compile(r"\bgru\b|general research use"), "GRU"),
+    (re.compile(r"\bhmb\b|health/medical/biomedical"), "HMB"),
+)
+_DELIM = (
+    r"(?=\s+(?:and|or|but|who|whom|that|which|where|whose|aged?|ages|with|having|has|have|in|among|at|from|for|data|"
+    r"including|include|includes|received|receiving|treated|taking|undergoing|enrolled|following|after|before|during|within|"
+    r"by|using|participating|studied|studies|study|cohorts?|as|on|to|than)\b|[,.;?!()]|\s*$)"
+)
+_TERM = r"(?P<term>[a-z0-9][a-z0-9\-'/ ]{1,60}?)(?:\s*\((?P<alias>[^)]{2,40})\))?"
+_COND_PREFIXES = (
+    # "with X as the primary disease" is handled first and most precisely
+    r"\bwith\s+(?P<term>[a-z0-9][a-z0-9\-'/ ]{1,60}?)\s+as\s+(?:the\s+)?(?:primary|main|principal)\s+(?:disease|condition|diagnosis|illness)\b(?P<alias>)",
+    r"\b(?:in\s+which|where)\s+(?P<term>[a-z0-9][a-z0-9\-'/ ]{1,60}?)\s+is\s+(?:a|an)\s+(?:related|secondary|comorbid)"
+    r"(?:\s+or\s+(?:related|secondary))?\s+(?:condition|disease|diagnosis)\b(?P<alias>)",
+    r"\bhistory\s+of\s+" + _TERM + _DELIM,
+    r"\b(?:diagnosed\s+with|diagnosis\s+of|suffering\s+from|affected\s+by|having)\s+" + _TERM + _DELIM,
+    r"\b(?:related\s+to|associated\s+with|focused\s+on|focus\s+on|concerning|regarding)\s+" + _TERM + _DELIM,
+    r"\b(?:participants?|patients?|subjects?|individuals?|people|persons?|cases?|children|adults?|women|men|volunteers?|cohorts?)\s+"
+    r"(?:with|having|who\s+have|who\s+had)\s+" + _TERM + _DELIM,
+    r"\bwith\s+" + _TERM + _DELIM,
+)
+_NOUN_RE = re.compile(
+    r"\b(?:find|show|list|identify|which|get)?\s*(?:pediatric|paediatric|adult|childhood|juvenile|elderly|infant|neonatal|dbgap)?\s*"
+    r"(?P<term>[a-z][a-z0-9\-' ]{2,40}?)\s+(?:studies|study|cohorts?|trials?)\b"
+)
+_MED_RE = re.compile(
+    r"\b(?:received|receiving|receive|treated\s+with|treatment\s+with|therapy\s+with|were\s+given|taking|administered|prescribed|exposed\s+to)\s+"
+    r"(?P<term>[a-z][a-z0-9\-' ]{2,40}?)(?:\s*\((?P<alias>[^)]{2,40})\))?" + _DELIM
+)
+_GENERIC_TERMS = {
+    "data", "information", "history", "exposure", "participant-level data", "participant level data", "genomic data", "sequence",
+    "sequences", "whole genomic sequences", "treatment", "treatments", "therapy", "therapies", "drug", "drugs", "medication",
+    "medications", "it", "them", "placebo", "dbgap", "dbgap studies", "participants", "patients", "subjects", "studies", "study",
+    "cohort", "consent", "the", "a", "an", "any", "all", "some", "variable", "variables", "phenotype", "phenotypes",
+    "treatment response", "response", "adverse events", "genomic", "genetic", "gwas", "samples", "sample",
+    "adult", "adults", "children", "elderly", "pediatric", "paediatric", "men", "women",
+    "find", "show", "list", "identify", "get", "which", "what", "dbgap study", "randomized", "case-control",
+}
+# Heuristic synonym groups so a generic disease word matches specific diagnoses ("cancer" -> leukemia, carcinoma, ...).
+CONDITION_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "cancer": ("cancer", "carcinoma", "neoplasm", "tumor", "tumour", "malignan", "leukemia", "leukaemia", "lymphoma",
+               "melanoma", "sarcoma", "glioma", "glioblastoma", "myeloma", "adenocarcinoma", "blastoma"),
+}
+_CONDITION_ALIASES = {"cancers": "cancer", "tumor": "cancer", "tumors": "cancer", "tumour": "cancer", "tumours": "cancer",
+                      "neoplasm": "cancer", "neoplasms": "cancer", "malignancy": "cancer", "malignancies": "cancer"}
+
+
+def _clean_term(raw: str) -> str:
+    term = re.sub(r"^(?:the|a|an|any|their|his|her)\s+", "", raw.strip().strip("-/' "))
+    return re.sub(r"\s+", " ", term)
+
+
+def _usable_term(term: str) -> bool:
+    if not term or term in _GENERIC_TERMS or len(term) < 3 or len(term) > 60:
+        return False
+    if extract_assay_terms(term) or extract_design_terms(term, explicit_only=False) or any(p.search(term) for p, _ in _CONSENT):
+        return False
+    if re.search(r"\b(?:aged?|years?|months?|old|older|younger)\b", term) or re.fullmatch(r"[\d\s.\-]+", term):
+        return False
+    return not re.match(r"(?:a\s+)?(?:history|histories)\b", term)  # "history of X" is captured as X by its own pattern
+
+
+def _age_predicates(q: str) -> list[dict[str, Any]]:
+    def years(val: str, unit: str | None) -> float:
+        return round(float(val) * (unit_to_years_factor(unit or "years") or 1.0), 4)
+
+    for rx in _AGE_RANGE_RES:
+        m = rx.search(q)
+        if m:
+            unit = m.group(3) if m.lastindex and m.lastindex >= 3 else None
+            return [{"type": "age", "min": years(m.group(1), unit), "max": years(m.group(2), unit), "raw": m.group(0).strip()}]
+    preds: list[dict[str, Any]] = []
+    for rx, key in ((_AGE_MIN_RE, "min"), (_AGE_MAX_RE, "max")):
+        for m in rx.finditer(q):
+            has_age_word, val, unit = m.group(1), m.group(2), m.group(3)
+            before, after = q[max(0, m.start() - 14):m.start()], q[m.end():m.end() + 14]
+            about_people = bool(_PEOPLE_BEFORE_RE.search(before)) and not _COUNT_NOUN_AFTER_RE.match(after)
+            if not (has_age_word or unit or about_people):
+                continue  # "over 50 participants" is a count, not an age bound
+            lo, hi = (years(val, unit), None) if key == "min" else (None, years(val, unit))
+            preds.append({"type": "age", "min": lo, "max": hi, "raw": m.group(0).strip()})
+            break
+    if preds:
+        merged = {"type": "age", "min": None, "max": None, "raw": " ".join(p["raw"] for p in preds)}
+        for p in preds:
+            merged["min"] = p["min"] if p["min"] is not None else merged["min"]
+            merged["max"] = p["max"] if p["max"] is not None else merged["max"]
+        return [merged]
+    for rx, lo, hi, group in _AGE_GROUPS:
+        m = rx.search(q)
+        if m:
+            return [{"type": "age", "min": lo, "max": hi, "raw": m.group(0), "group": group}]
+    return []
+
+
+def _terms(q: str, patterns: tuple[str, ...], primary: bool = False) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for pat in patterns:
+        for m in re.finditer(pat, q):
+            term = _clean_term(m.group("term"))
+            if _usable_term(term) and term not in {f["value"] for f in found}:
+                aliases = [_clean_term(a) for a in re.split(r"[;,/]| or ", (m.groupdict().get("alias") or "")) if a.strip()]
+                found.append({"value": term, "aliases": [a for a in aliases if a], "raw": m.group(0).strip(), "primary": primary})
+    return found
+
+
+def parse_cohort_query(query: str) -> list[dict[str, Any]]:
+    """Deterministic parse of an information need into atomic predicates (see module docstring)."""
+    q = " ".join(str(query or "").lower().split())
+    predicates: list[dict[str, Any]] = _age_predicates(q)
+    for mod in extract_assay_terms(q):
+        predicates.append({"type": "modality", "value": mod, "raw": mod})
+    for design in extract_design_terms(q):
+        predicates.append({"type": "design", "value": design, "raw": design})
+    for rx, code in _CONSENT:
+        if rx.search(q):
+            predicates.append({"type": "consent", "value": code, "raw": code})
+            break
+    meds = _terms(q, (_MED_RE.pattern,))
+    med_terms = {m["value"] for m in meds}
+    conds = [c for c in _terms(q, (_COND_PREFIXES[0],), primary=True) if c["value"] not in med_terms]  # "... as the primary disease"
+    seen = {c["value"] for c in conds}
+    conds += [c for c in _terms(q, _COND_PREFIXES[1:]) if c["value"] not in med_terms and c["value"] not in seen]
+    if not conds:  # "pediatric asthma studies": the subject noun before "studies" is the study's disease
+        conds = [c for c in _terms(q, (_NOUN_RE.pattern,), primary=True) if c["value"] not in med_terms]
+    for c in conds:
+        predicates.append({"type": "condition", **c})
+    for m in meds:
+        predicates.append({"type": "medication", **m})
+    return predicates
+
+
+# --------------------------------------------------------------------------- #
+# Evidence matching
+# --------------------------------------------------------------------------- #
+def _term_regex(term: str) -> re.Pattern[str]:
+    """Word-prefix match ('asthma' -> 'asthmatic'); whole-word for short terms ('sle' must not match 'sleep')."""
+    body = r"\s+".join(re.escape(part) for part in term.lower().split())
+    return re.compile(rf"(?<![a-z0-9]){body}" + (r"(?![a-z0-9])" if len(term) <= 4 else ""))
+
+
+def _term_variants(pred: dict[str, Any]) -> list[re.Pattern[str]]:
+    term = str(pred["value"]).lower()
+    group = _CONDITION_ALIASES.get(term, term)
+    names = list(CONDITION_SYNONYMS.get(group, (term,))) if pred["type"] == "condition" else [term]
+    names += [str(a).lower() for a in pred.get("aliases", [])]
+    return [_term_regex(n) for n in dict.fromkeys(names)]
+
+
+def _find_term_evidence(
+    pred: dict[str, Any], study_row: sqlite3.Row, get_vars: Any
+) -> tuple[str, str, float] | None:
+    """
+    (span, source, weight) where any variant of the term appears. Tiers: title / main disease (1.0), other study text
+    (0.7), variable names / descriptions / value labels (0.5). A `primary` condition ("... as the primary disease",
+    "pediatric asthma studies") must match the title or main disease; a passing mention is not enough.
+    """
+    variants = _term_variants(pred)
+    headline = f"{study_row['title']} {study_row['main_disease'] or ''}".lower()
+    for rx in variants:
+        m = rx.search(headline)
+        if m:
+            return f"title / main disease matches '{m.group(0)}'", "study", 1.0
+    if pred.get("primary"):
+        return None
+    body = str(study_row["description"] or "").lower()
+    for rx in variants:
+        m = rx.search(body)
+        if m:
+            return f"study description matches '{m.group(0)}'", "study", 0.7
+    for v in get_vars():
+        blob = f"{v['name']} {v['description']} {v['value_codes'] or ''} {v['stats_json'] or ''}".lower()
+        for rx in variants:
+            if rx.search(blob):
+                return f"{v['name']}: {v['description']}", v["phv"], 0.5
+    return None
+
+
+_PRIORITY = {"consent": 0, "modality": 1, "design": 1, "condition": 2, "medication": 2, "age": 3}
 
 
 def verify_study_against_predicates(
     conn: sqlite3.Connection,
     study_row: sqlite3.Row,
     predicates: list[dict[str, Any]],
+    strict_age: bool = False,
 ) -> tuple[bool, float, list[dict[str, Any]]]:
     """
     Evaluates a single study against ALL mandatory atomic predicates.
-    Returns (passes_all, aggregate_score, provenance_spans).
+    Returns (passes_all, aggregate_score, provenance_spans). Variables are loaded lazily, after the cheap
+    study-level predicates (consent, assay) have already passed.
+
+    Age: numeric ranges (var_summary, normalised to years) decide whenever they exist. Only when a study has NO numeric
+    age data, a keyword request (adult / pediatric / elderly, not an explicit range) is checked against the study text
+    and marked 'inferred' with a lower score; `strict_age=True` disables that fallback.
     """
     phs = study_row["phs"]
-    study_text = f"{study_row['title']} {study_row['description']}".lower()
+    study_text = f"{study_row['title']} {study_row['description']} {study_row['main_disease'] or ''}".lower()
     consents = {c.upper() for c in json.loads(study_row["consent_codes"] or "[]")}
-    modalities = {m.upper() for m in json.loads(study_row["modalities"] or "[]")}
+    modalities = {m.upper() for m in json.loads(study_row["modalities"] or "[]")}  # canonical assay terms
+    designs = {d.upper() for d in json.loads(study_row["design_terms"] or "[]")}
+    cache: dict[str, list[sqlite3.Row]] = {}
 
-    var_rows = conn.execute("SELECT * FROM variables WHERE phs = ?", (phs,)).fetchall()
+    def get_vars() -> list[sqlite3.Row]:
+        if "rows" not in cache:
+            cache["rows"] = conn.execute("SELECT * FROM variables WHERE phs = ?", (phs,)).fetchall()
+        return cache["rows"]
+
     provenance: list[dict[str, Any]] = []
     score = 0.0
-
-    for pred in predicates:
+    for pred in sorted(predicates, key=lambda p: _PRIORITY.get(p["type"], 9)):
         ptype = pred["type"]
-
         if ptype == "age":
-            req_min = pred.get("min")
-            req_max = pred.get("max")
-            age_vars = [
-                v for v in var_rows
-                if "age" in f"{v['name']} {v['description']}".lower()
-                and (v["min_val"] is not None or v["max_val"] is not None)
-            ]
-            if not age_vars:
-                return False, 0.0, []
-
-            matched_age = False
+            req_min, req_max = pred.get("min"), pred.get("max")
+            # Real numeric ranges come from *.var_summary.xml, normalised to years at ingest, so
+            # "12-60 months" is stored as 1-5 years and cannot satisfy an adult constraint.
+            age_vars = [v for v in get_vars() if v["is_age"] and (v["age_min_years"] is not None or v["age_max_years"] is not None)]
+            hit = None
             for av in age_vars:
-                s_min = av["min_val"] if av["min_val"] is not None else 0.0
-                s_max = av["max_val"] if av["max_val"] is not None else 120.0
-                if req_min is not None and s_max < req_min:
+                s_min = av["age_min_years"] if av["age_min_years"] is not None else 0.0
+                s_max = av["age_max_years"] if av["age_max_years"] is not None else 120.0
+                if (req_min is not None and s_max < req_min) or (req_max is not None and s_min > req_max):
                     continue
-                if req_max is not None and s_min > req_max:
-                    continue
-                matched_age = True
-                provenance.append({
-                    "predicate": pred["raw"],
-                    "source": av["phv"],
-                    "span": f"{av['name']} [{s_min}, {s_max}] {av['units']}",
-                })
-                score += 1.0
+                hit = (av, s_min, s_max)
                 break
-            if not matched_age:
-                return False, 0.0, []
-
+            if hit is None:
+                group = pred.get("group")
+                if age_vars or strict_age or not group:
+                    return False, 0.0, []  # numeric data contradicts the request, or the request is an explicit range
+                if group == "adult":  # adult unless the text says pediatric-only
+                    stated = bool(_GROUP_TEXT_RES["adult"].search(study_text))
+                    if _GROUP_TEXT_RES["pediatric"].search(study_text) and not stated:
+                        return False, 0.0, []
+                    why = "text mentions adults" if stated else "no numeric age data and no pediatric terms"
+                    weight = 0.75 if stated else 0.5
+                elif group in _GROUP_TEXT_RES and _GROUP_TEXT_RES[group].search(study_text):
+                    why, weight = f"text mentions {group} participants", 0.75
+                else:
+                    return False, 0.0, []
+                provenance.append({"predicate": pred["raw"], "source": phs, "span": f"inferred from study text ({why}); no numeric age data"})
+                score += weight
+                continue
+            av, s_min, s_max = hit
+            provenance.append({
+                "predicate": pred["raw"], "source": av["phv"],
+                "span": f"{av['name']} [{s_min}, {s_max}] years (reported units: {av['units'] or 'n/a'}, {av['age_unit_basis']})",
+            })
         elif ptype == "modality":
-            req_mod = str(pred["value"]).upper()
-            if req_mod not in modalities and req_mod.lower() not in study_text:
+            # Canonical assay terms on both sides ("whole genomic sequences" -> WGS); design terms are not assays.
+            req_mod = (canonical_assay(str(pred["value"])) or str(pred["value"])).upper()
+            if req_mod not in modalities:
                 return False, 0.0, []
-            provenance.append({
-                "predicate": pred["raw"],
-                "source": phs,
-                "span": f"modalities={sorted(modalities)}",
-            })
-            score += 1.0
-
+            provenance.append({"predicate": pred["raw"], "source": phs, "span": f"modalities={sorted(modalities)}"})
+        elif ptype == "design":
+            if str(pred["value"]).upper() not in designs:
+                return False, 0.0, []
+            provenance.append({"predicate": pred["raw"], "source": phs, "span": f"design_terms={sorted(designs)}"})
         elif ptype == "consent":
-            req_con = str(pred["value"]).upper()
-            if req_con not in consents:
+            if str(pred["value"]).upper() not in consents:
                 return False, 0.0, []
-            provenance.append({
-                "predicate": pred["raw"],
-                "source": phs,
-                "span": f"consent_codes={sorted(consents)}",
-            })
-            score += 1.0
-
-        elif ptype == "condition":
-            term = str(pred["value"]).lower()
-            matched_span: str | None = None
-            matched_src: str = phs
-            if term in study_text:
-                matched_span = f"study_text matches '{term}'"
-            else:
-                for v in var_rows:
-                    blob = f"{v['name']} {v['description']} {v['value_codes']}".lower()
-                    if term in blob:
-                        matched_span = f"{v['name']}: {v['description']}"
-                        matched_src = v["phv"]
-                        break
-            if matched_span is None:
+            provenance.append({"predicate": pred["raw"], "source": phs, "span": f"consent_codes={sorted(consents)}"})
+        elif ptype in {"condition", "medication"}:
+            found = _find_term_evidence(pred, study_row, get_vars)
+            if found is None:
                 return False, 0.0, []
-            provenance.append({
-                "predicate": pred["raw"],
-                "source": matched_src,
-                "span": matched_span,
-            })
-            score += 1.0
-
-    final_score = score + (0.01 * len(provenance))
-    return True, round(final_score, 4), provenance
+            span, source, weight = found
+            provenance.append({"predicate": pred["raw"], "source": phs if source == "study" else source, "span": span})
+            score += weight
+            continue
+        else:
+            return False, 0.0, []  # unknown predicate type: never silently ignore a hard constraint
+        score += 1.0
+    return True, round(score + 0.01 * len(provenance), 4), provenance
 
 
 def evaluate_cohort_query(
     db_path: str | Path,
     query_record: dict[str, Any],
-    llm: OfflineLLMBackend | None = None,
-    top_k: int = 20,
+    top_k: int | None = None,
+    strict_age: bool = False,
 ) -> dict[str, Any]:
-    backend = llm or load_offline_llm()
-    qid = str(query_record.get("query_id") or query_record.get("id") or "q0")
-    query_text = str(query_record.get("query") or query_record.get("text") or "")
-
-    parsed = backend.generate_json(query_text, schema_hint="cohort_constraints")
-    predicates: list[dict[str, Any]] = parsed.get("predicates", [])
+    """Parse the information need and return every qualifying study, best first. No result cap by default."""
+    qid = str(query_record.get("info_need_id") or "q0")
+    query_text = str(query_record.get("info_need") or "")
+    predicates = parse_cohort_query(query_text)
 
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     studies = conn.execute("SELECT * FROM studies").fetchall()
-
     qualified: list[dict[str, Any]] = []
-    for st in studies:
-        ok, score, spans = verify_study_against_predicates(conn, st, predicates)
-        if ok:
-            qualified.append({
-                "phs": st["phs"],
-                "score": score,
-                "provenance": spans,
-            })
-
+    if predicates:  # an unparseable need must not return every study
+        for st in studies:
+            ok, score, spans = verify_study_against_predicates(conn, st, predicates, strict_age=strict_age)
+            if ok:
+                qualified.append({
+                    "phs": st["phs"],
+                    "accession": st["accession"],  # versioned phsNNNNNN.vN.pM from the index, or None (never invented)
+                    "score": score,
+                    "provenance": spans,
+                })
+    else:
+        logger.warning("Task 100 %s: no predicates parsed from %r; returning []", qid, query_text)
     conn.close()
     qualified.sort(key=lambda item: (-item["score"], item["phs"]))
-
     return {
-        "query_id": qid,
-        "query": query_text,
+        "info_need_id": qid,
+        "info_need": query_text,
         "predicates": predicates,
-        "studies": qualified[:top_k],
+        "studies": qualified if top_k is None else qualified[:top_k],
     }
 
 
@@ -153,15 +376,40 @@ def run_task100(
     db_path: str | Path,
     queries_path: str | Path,
     output_path: str | Path,
-    model_path: str | None = None,
+    team_id: str | None = None,
+    submission_id: str | None = None,
+    flag_report_path: str | Path | None = None,
+    strict_age: bool = False,
 ) -> int:
-    llm = load_offline_llm(model_path=model_path)
+    """
+    Writes official Task 100 rows, fully offline (no model is loaded). Qualifying studies without a versioned
+    accession in the index cannot be reported as 'phsXXXXXX.vY.pZ'; they are skipped, counted, logged, and
+    (optionally) written to `flag_report_path` as JSON instead of receiving an invented version.
+    """
+    skipped: dict[str, list[str]] = {}  # info_need_id -> phs without versioned accession
     queries = list(read_records(queries_path, task_id=100))
 
     def _generate() -> Any:
         for q in queries:
-            yield evaluate_cohort_query(db_path=db_path, query_record=q, llm=llm)
+            res = evaluate_cohort_query(db_path=db_path, query_record=q, strict_age=strict_age)
+            team, sub = resolve_metadata(q, team_id, submission_id)
+            ranked = [s for s in res["studies"] if s["accession"] and VERSIONED_PHS_RE.match(s["accession"])]
+            dropped = [s["phs"] for s in res["studies"] if s not in ranked]
+            if dropped:
+                skipped[res["info_need_id"]] = dropped
+            yield build_task100_record(
+                team, sub, res["info_need_id"], res["info_need"],
+                [s["accession"] for s in ranked],  # ranked; [] when no study qualifies
+            )
 
     written = write_records(output_path, _generate(), task_id=100)
+    if skipped:
+        n = sum(len(v) for v in skipped.values())
+        logger.warning(
+            "Task 100 skipped %d qualifying stud(ies) across %d info need(s) with no versioned accession: %s",
+            n, len(skipped), {k: v[:10] for k, v in list(skipped.items())[:5]},
+        )
+        if flag_report_path:
+            Path(flag_report_path).write_text(json.dumps(skipped, indent=2), encoding="utf-8")
     logger.info("Task 100 wrote %d feasibility responses to %s", written, output_path)
     return written

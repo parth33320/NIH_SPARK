@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+
+os.environ["SPARK_MODEL_BACKEND"] = "mock"  # unit tests never load real weights, whatever the shell has set
+
 import socket
 import tempfile
 import unittest
@@ -120,9 +124,14 @@ class TestPubMedPhase2Offline(unittest.TestCase):
         write_records(
             queries_path,
             [
+                # `request` inside metadata is the official fallback for `info_need`
                 {
-                    "query_id": "q_prov_1",
-                    "query": "Which pivotal trial led to FDA approval of dapagliflozin for heart failure?",
+                    "metadata": {
+                        "team_id": "tm",
+                        "submission_id": "sb",
+                        "info_need_id": "q_prov_1",
+                        "request": "Which pivotal trial led to FDA approval of dapagliflozin for heart failure?",
+                    }
                 }
             ],
         )
@@ -130,11 +139,25 @@ class TestPubMedPhase2Offline(unittest.TestCase):
         run_task166(db_path=self.db_path, queries_path=queries_path, output_path=out_path, top_k=5)
         preds = list(read_records(out_path))
         self.assertEqual(len(preds), 1)
-        ranked = preds[0]["ranked_pmcids"]
+        self.assertEqual(list(preds[0]), ["metadata", "response"])
+        self.assertEqual(preds[0]["metadata"]["info_need_id"], "q_prov_1")
+        self.assertTrue(preds[0]["metadata"]["info_need"].startswith("Which pivotal trial"))
+        ranked = preds[0]["response"]
+        self.assertLessEqual(len(ranked), 5)
+        self.assertEqual(ranked[0], "PMID: 31000001")  # PMC1001, reported as its PMID
+        self.assertFalse(any("39999999" in r or "PMC9999" in r for r in ranked))
+        self.assertAlmostEqual(compute_mrr({"q_prov_1": ranked}, {"q_prov_1": {"PMID: 31000001"}}, k=5), 1.0)
 
-        self.assertEqual(ranked[0], "PMC1001")
-        self.assertNotIn("PMC9999", ranked)
-        self.assertAlmostEqual(compute_mrr({"q_prov_1": ranked}, {"q_prov_1": {"PMC1001"}}, k=5), 1.0)
+    def _source_texts(self) -> dict[str, list[str]]:
+        """record_id -> indexed source texts (abstract under PMID, full-text results under PMCID)."""
+        texts: dict[str, list[str]] = {}
+        for art in read_records(self.snapshot_dir / "batch_001.jsonl"):
+            if art.get("abstract"):
+                texts.setdefault(f"PMID: {art['pmid']}", []).append(art["abstract"])
+            for field in ("methods", "results"):  # both are PMC full-text sections
+                if art.get(field):
+                    texts.setdefault(f"PMCID: {art['pmcid']}", []).append(art[field])
+        return texts
 
     def test_task199_grounded_synthesis_schema_and_entailment(self) -> None:
         build_pubmed_index(
@@ -144,32 +167,52 @@ class TestPubMedPhase2Offline(unittest.TestCase):
         )
         queries_path = self.root / "queries_199.jsonl"
         out_path = self.root / "task199.jsonl"
+        meta = {"team_id": "tm", "submission_id": "sb"}
         write_records(
             queries_path,
             [
                 {
-                    "query_id": "q_syn_1",
-                    "query": "What is the clinical evidence for dapagliflozin in heart failure outcomes?",
-                }
+                    "metadata": {
+                        **meta,
+                        "info_need_id": "q_syn_1",
+                        "info_need": "What is the clinical evidence for dapagliflozin in heart failure outcomes?",
+                    }
+                },
+                {"metadata": {**meta, "info_need_id": "q_none", "info_need": "zzzz qqqq wwww"}},
             ],
         )
 
         run_task199(db_path=self.db_path, queries_path=queries_path, output_path=out_path)
         preds = list(read_records(out_path))
-        self.assertEqual(len(preds), 1)
+        self.assertEqual(len(preds), 2)
         row = preds[0]
-
-        for key in ("response_str", "sentences", "references"):
-            self.assertIn(key, row)
-
+        self.assertEqual(list(row), ["metadata", "response_str", "sentences", "references"])
         self.assertTrue(len(row["sentences"]) >= 1)
-        self.assertIn("PMC1001", row["references"])
-        self.assertNotIn("PMC9999", row["references"])
-        self.assertEqual(row["response_str"], " ".join(row["sentences"]))
+
+        refs = row["references"]
+        self.assertEqual(len({r["reference_id"] for r in refs}), len(refs))  # one reference id per passage
+        record_ids = {r["record_id"] for r in refs}
+        self.assertIn("PMID: 31000001", record_ids)  # PMC1001 abstract excerpt -> PMID
+        self.assertIn("PMCID: PMC1001", record_ids)  # PMC1001 results (full-text) excerpt -> PMCID
+        self.assertFalse(any("9999" in rid for rid in record_ids))
+        sources = self._source_texts()
+        for r in refs:
+            self.assertTrue(any(r["ref_excerpt"] in src for src in sources[r["record_id"]]), r)  # verbatim
+
+        body, _section = row["response_str"].split("\nReferences\n")
+        for i, entry in enumerate(row["sentences"], start=1):
+            inner = entry[f"sentence{i}"]
+            self.assertNotIn("[", inner["text"])
+            for cid in inner["supported_citations"]:
+                self.assertIn(f"[{cid}]", body)
+
+        # No evidence -> SOP "Unanswerable" row
+        self.assertEqual(preds[1]["response_str"], "Unanswerable")
+        self.assertEqual(list(preds[1]), ["metadata", "response_str"])
 
         scores = compute_task2_quality_stub(
-            predictions=[{"id": "q_syn_1", **row}],
-            references=[{"id": "q_syn_1", "references": ["PMC1001", "PMC1003"]}],
+            predictions=[{"id": "q_syn_1", "sentences": row["sentences"], "references": sorted(record_ids)}],
+            references=[{"id": "q_syn_1", "references": ["PMID: 31000001", "PMCID: PMC1001"]}],
         )
         self.assertGreater(scores["gnp"], 0.0)
 

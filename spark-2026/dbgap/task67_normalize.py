@@ -6,7 +6,15 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Literal
 
-from common.io_adapters import read_records, write_records
+from common.io_adapters import TASK_SCHEMA_SPECS, build_output_serializer, read_records, with_ont_none, write_records
+from common.submission_schema import (
+    ENV_EMIT_ONT_NONE,
+    base_accession,
+    build_task67_record,
+    env_flag,
+    format_target,
+    resolve_metadata,
+)
 from common.local_llm import OfflineModelSuite, load_offline_llm
 from common.logging_utils import get_logger
 
@@ -85,6 +93,8 @@ DEFAULT_VOCAB_INDEX: list[dict[str, Any]] = [
         "label": "Age",
         "synonyms": ["age", "age at enrollment", "subject age", "age_yrs"],
         "allowed_units": ["years", "yrs", "yr", "months", ""],
+        # Same concept in another vocabulary: emitted alongside the primary target (multi-vocab exact).
+        "also_maps_to": [{"vocab": "SNOMED_CT", "code": "SNOMED:424144002", "label": "Current chronological age"}],
     },
     {
         "code": "UMLS:C0036864",
@@ -159,6 +169,27 @@ def load_vocab_index(vocab_path: str | Path | None = None) -> list[dict[str, Any
     return DEFAULT_VOCAB_INDEX
 
 
+EXACT_SCORE_THRESHOLD = 0.60
+
+
+def _norm_text(text: Any) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(text or "").lower()))
+
+
+def _is_exact(var_row: dict[str, Any], entry: dict[str, Any], score: float) -> bool:
+    """Exact when the variable's name/description equals the concept label or a synonym, or the score is high."""
+    names = {_norm_text(entry.get("label")), *(_norm_text(s) for s in entry.get("synonyms", []))}
+    own = {_norm_text(var_row.get("name")), _norm_text(var_row.get("description"))} - {""}
+    return bool(own & names) or score >= EXACT_SCORE_THRESHOLD
+
+
+def _targets_for(entry: dict[str, Any]) -> dict[str, list[str]]:
+    targets = {entry["vocab"]: [format_target(entry["code"], entry["label"])]}
+    for extra in entry.get("also_maps_to", []):
+        targets.setdefault(extra["vocab"], []).append(format_target(extra["code"], extra["label"]))
+    return targets
+
+
 def normalize_variable(
     var_row: dict[str, Any],
     vocab_index: list[dict[str, Any]],
@@ -187,13 +218,16 @@ def normalize_variable(
             "mapped_label": None,
             "confidence": 0.0,
             "synthesized_context": context,
+            "mapping_type": "",
+            "targets": {},
         }
 
     query_text = f"{var_row.get('name', '')} {var_row.get('description', '')}".strip()
     query_tokens = set(re.findall(r"[a-z0-9]+", context.lower()))
     cand_texts = [f"{c.get('label', '')}: {', '.join(c.get('synonyms', []))}" for c in candidates]
-    embeddings = model_suite.embed([query_text, *cand_texts])
-    q_vec, cand_vecs = embeddings[0], embeddings[1:]
+    # The variable text is the query (bge adds its query prefix here); ontology candidates are documents (never prefixed).
+    q_vec = model_suite.embed_query([query_text])[0]
+    cand_vecs = model_suite.embed_documents(cand_texts)
 
     scored: list[tuple[float, dict[str, Any]]] = []
     for entry, c_vec, c_text in zip(candidates, cand_vecs, cand_texts):
@@ -216,6 +250,8 @@ def normalize_variable(
         "mapped_label": best_entry["label"] if best_score > 0.10 else None,
         "confidence": round(best_score, 4),
         "synthesized_context": context,
+        "mapping_type": ("exact" if _is_exact(var_row, best_entry, best_score) else "related") if best_score > 0.10 else "",
+        "targets": _targets_for(best_entry) if best_score > 0.10 else {},
     }
 
 
@@ -224,33 +260,61 @@ def run_task67(
     input_path: str | Path | None,
     output_path: str | Path,
     vocab_path: str | Path | None = None,
+    team_id: str | None = None,
+    submission_id: str | None = None,
+    emit_ont_none: bool | None = None,
 ) -> int:
+    """Writes official Task 67 rows. `emit_ont_none` defaults to the SPARK_EMIT_ONT_NONE env flag (off)."""
+    ont_none = env_flag(ENV_EMIT_ONT_NONE) if emit_ont_none is None else emit_ont_none
     suite = load_offline_llm()
     vocab = load_vocab_index(vocab_path)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
-
     tables = {r["pht"]: dict(r) for r in conn.execute("SELECT * FROM tables_meta")}
     studies = {r["phs"]: dict(r) for r in conn.execute("SELECT * FROM studies")}
-
-    if input_path and Path(input_path).exists():
+    db_vars = {r["phv"]: dict(r) for r in conn.execute("SELECT * FROM variables")}
+    from_input = bool(input_path and Path(input_path).exists())
+    if from_input:
         target_vars = list(read_records(input_path, task_id=67))
     else:
-        target_vars = [dict(r) for r in conn.execute("SELECT * FROM variables")]
+        target_vars = [dict(v) for v in db_vars.values()]
 
     def _generate() -> Any:
-        for var in target_vars:
-            pht = str(var.get("pht") or "").lower()
-            phs = str(var.get("phs") or "").lower()
-            yield normalize_variable(
-                var,
+        for idx, var in enumerate(target_vars, start=1):
+            # Echo the submitted accessions exactly; look up the index by unversioned accession.
+            source = {
+                "study_accession": str(var.get("phs") or ""),
+                "variable_accession": str(var.get("phv") or ""),
+                "variable_name": str(var.get("name") or ""),
+                "variable_description": str(var.get("description") or ""),
+            }
+            db_row = db_vars.get(base_accession(source["variable_accession"]), {})
+            var_row = {**db_row, **{k: v for k, v in var.items() if v not in (None, "")}}
+            pht = str(var_row.get("pht") or "").lower()
+            study_row = studies.get(base_accession(source["study_accession"]))
+            if not from_input and study_row is not None:
+                # Index-derived accession; unversioned only when the index has no version (never invented).
+                source["study_accession"] = study_row.get("accession") or study_row["phs"]
+            result = normalize_variable(
+                var_row,
                 vocab_index=vocab,
                 table_meta=tables.get(pht),
-                study_meta=studies.get(phs),
+                study_meta=study_row,
                 suite=suite,
             )
+            team, sub = resolve_metadata(var, team_id, submission_id)
+            yield build_task67_record(
+                team_id=team,
+                submission_id=sub,
+                mapping_id=str(var.get("mapping_id") or f"dbT1_{idx:03d}"),
+                source_variable=source,
+                mapping_type=result["mapping_type"],
+                targets_by_vocab=result["targets"],
+                emit_ont_none=ont_none,
+            )
 
-    written = write_records(output_path, _generate(), task_id=67)
+    serializer = build_output_serializer(with_ont_none(TASK_SCHEMA_SPECS[67], ont_none))
+    written = write_records(output_path, _generate(), serializer=serializer)
     conn.close()
     logger.info("Task 67 wrote %d variable mappings to %s", written, output_path)
     return written

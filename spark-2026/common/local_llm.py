@@ -1,15 +1,24 @@
+"""
+Model-suite interface, the deterministic mock, config resolution and the backend factory.
+
+  SPARK_MODEL_BACKEND = mock | real     (default mock: fast unit tests, no weights, no torch)
+  SPARK_MODELS_DIR    = directory holding the model folders (real backend; weights are loaded from nowhere else)
+  SPARK_EMBEDDER      = bge-small-en-v1.5 | pubmedbert-base-embeddings   (the embedder toggle)
+
+The real backend lives in common/model_backend.py and is imported only when it is selected.
+"""
 from __future__ import annotations
 
 import abc
-import json
 import math
 import os
 import re
+import zlib
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Sequence
 
 from common.logging_utils import get_logger
+from common.model_registry import DEFAULT_EMBEDDER, NLI_NAME, RERANKER_NAME, get_embedder_spec
 
 logger = get_logger("common.local_llm")
 
@@ -18,43 +27,46 @@ logger = get_logger("common.local_llm")
 class ModelConfig:
     backend: str = "mock"  # "mock" | "real"
     models_dir: str = "/models"
-    embedder_id: str = "BAAI/bge-small-en-v1.5"
-    reranker_id: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    nli_id: str = "cross-encoder/nli-deberta-v3-xsmall"
-    gguf_filename: str = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
-    n_ctx: int = 2048
+    embedder_id: str = DEFAULT_EMBEDDER
+    reranker_id: str = RERANKER_NAME
+    nli_id: str = NLI_NAME
     n_threads: int = 2
     seed: int = 42
 
 
 def resolve_model_config(overrides: dict[str, Any] | None = None) -> ModelConfig:
-    """Resolve config from YAML overrides + environment variables (env wins)."""
+    """
+    Resolve config from YAML-style overrides + environment variables (env wins).
+    The embedder is validated against the registry: an unknown name fails here, not deep inside a run.
+    """
     ov = overrides or {}
     backend = os.environ.get("SPARK_MODEL_BACKEND", str(ov.get("backend", "mock"))).strip().lower()
-    models_dir = os.environ.get("SPARK_MODELS_DIR", str(ov.get("models_dir", "/models"))).strip()
+    embedder = os.environ.get("SPARK_EMBEDDER") or str(ov.get("embedder_id") or ov.get("embedder") or DEFAULT_EMBEDDER)
     return ModelConfig(
         backend=backend if backend in {"mock", "real"} else "mock",
-        models_dir=models_dir,
-        embedder_id=str(ov.get("embedder_id", "BAAI/bge-small-en-v1.5")),
-        reranker_id=str(ov.get("reranker_id", "cross-encoder/ms-marco-MiniLM-L-6-v2")),
-        nli_id=str(ov.get("nli_id", "cross-encoder/nli-deberta-v3-xsmall")),
-        gguf_filename=os.environ.get("SPARK_GGUF_FILE", str(ov.get("gguf_filename", "qwen2.5-1.5b-instruct-q4_k_m.gguf"))),
-        n_ctx=int(ov.get("n_ctx", 2048)),
+        models_dir=os.environ.get("SPARK_MODELS_DIR", str(ov.get("models_dir", "/models"))).strip(),
+        embedder_id=get_embedder_spec(embedder).name,
+        reranker_id=str(ov.get("reranker_id", RERANKER_NAME)),
+        nli_id=str(ov.get("nli_id", NLI_NAME)),
         n_threads=int(os.environ.get("SPARK_N_THREADS", ov.get("n_threads", 2))),
         seed=int(ov.get("seed", 42)),
     )
 
 
-def _local_repo_path(models_dir: str, repo_id: str) -> Path:
-    return Path(models_dir) / repo_id.replace("/", "__")
-
-
 class OfflineModelSuite(abc.ABC):
-    """Unified interface for embeddings, cross-encoder reranking, NLI entailment, and local LLM."""
+    """Unified interface for embeddings, cross-encoder reranking and NLI."""
 
     @abc.abstractmethod
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         raise NotImplementedError
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        """Passages / candidates (never carries a query prefix)."""
+        return self.embed(texts)
+
+    def embed_query(self, texts: Sequence[str]) -> list[list[float]]:
+        """Search queries (the real backend applies the embedder's query prefix here, e.g. bge)."""
+        return self.embed(texts)
 
     @abc.abstractmethod
     def rerank(self, query: str, passages: Sequence[str]) -> list[float]:
@@ -65,6 +77,14 @@ class OfflineModelSuite(abc.ABC):
     def verify_entailment(self, premise: str, hypothesis: str) -> float:
         """Returns entailment probability in [0.0, 1.0]."""
         raise NotImplementedError
+
+    def nli_probs(self, premise: str, hypothesis: str) -> dict[str, float]:
+        """{'contradiction', 'entailment', 'neutral'} probabilities."""
+        e = self.verify_entailment(premise, hypothesis)
+        return {"contradiction": 0.0, "entailment": e, "neutral": 1.0 - e}
+
+    def nli_probs_batch(self, pairs: Sequence[tuple[str, str]]) -> list[dict[str, float]]:
+        return [self.nli_probs(p, h) for p, h in pairs]
 
     @abc.abstractmethod
     def generate_json(self, prompt: str, schema_hint: str = "", seed: int = 42) -> dict[str, Any]:
@@ -83,9 +103,11 @@ class OfflineModelSuite(abc.ABC):
 # Backward-compatible alias for Phase 1/2 imports
 OfflineLLMBackend = OfflineModelSuite
 
+_NEGATION_RE = re.compile(r"\b(?:no|not|never|without|none|neither|nor|cannot|fail(?:s|ed)?)\b|n't")
+
 
 class DeterministicMockSuite(OfflineModelSuite):
-    """Fast, zero-weight deterministic suite for unit tests and lightweight CI."""
+    """Fast, zero-weight deterministic suite. Used ONLY for unit tests and lightweight CI, never for a real run."""
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         # 64-dim hashed bag-of-tokens L2-normalized vector
@@ -94,7 +116,7 @@ class DeterministicMockSuite(OfflineModelSuite):
         for text in texts:
             vec = [0.0] * dim
             for tok in re.findall(r"[a-z0-9]+", text.lower()):
-                idx = hash(tok) % dim
+                idx = zlib.crc32(tok.encode("utf-8")) % dim  # stable across processes (hash() is salted per run)
                 vec[idx] += 1.0
             norm = math.sqrt(sum(v * v for v in vec)) or 1.0
             out.append([v / norm for v in vec])
@@ -117,199 +139,34 @@ class DeterministicMockSuite(OfflineModelSuite):
             return 1.0
         return len(p_tokens & h_tokens) / len(h_tokens)
 
+    def nli_probs(self, premise: str, hypothesis: str) -> dict[str, float]:
+        """Lexical stand-in: similar wording with opposite negation counts as a contradiction."""
+        p_tokens = set(re.findall(r"[a-z0-9]+", premise.lower()))
+        h_tokens = set(re.findall(r"[a-z0-9]+", hypothesis.lower()))
+        jaccard = len(p_tokens & h_tokens) / len(p_tokens | h_tokens) if (p_tokens | h_tokens) else 0.0
+        if bool(_NEGATION_RE.search(premise.lower())) != bool(_NEGATION_RE.search(hypothesis.lower())) and jaccard >= 0.35:
+            return {"contradiction": 0.9, "entailment": 0.05, "neutral": 0.05}
+        e = self.verify_entailment(premise, hypothesis)
+        return {"contradiction": 0.0, "entailment": e, "neutral": 1.0 - e}
+
     def generate_json(self, prompt: str, schema_hint: str = "", seed: int = 42) -> dict[str, Any]:
-        if schema_hint == "cohort_constraints":
-            return self._parse_cohort_constraints(prompt)
         if schema_hint == "provenance_expansion":
             return {"expanded_query": ""}
         return {"raw": prompt[:200], "seed": seed}
 
-    @staticmethod
-    def _parse_cohort_constraints(query: str) -> dict[str, Any]:
-        q_lower = query.lower()
-        predicates: list[dict[str, Any]] = []
 
-        between = re.search(r"aged?\s*(?:between|from)?\s*(\d{1,3})\s*(?:to|and|-)\s*(\d{1,3})", q_lower)
-        if between:
-            predicates.append({
-                "type": "age",
-                "min": float(between.group(1)),
-                "max": float(between.group(2)),
-                "raw": between.group(0),
-            })
-        else:
-            ge = re.search(r"age\s*(?:>=|>|over|at least|older than)\s*(\d{1,3})", q_lower)
-            le = re.search(r"age\s*(?:<=|<|under|at most|younger than)\s*(\d{1,3})", q_lower)
-            if ge:
-                predicates.append({"type": "age", "min": float(ge.group(1)), "max": None, "raw": ge.group(0)})
-            if le:
-                predicates.append({"type": "age", "min": None, "max": float(le.group(1)), "raw": le.group(0)})
-            if not ge and not le and re.search(r"\badults?\b", q_lower):
-                predicates.append({"type": "age", "min": 18.0, "max": None, "raw": "adults"})
-
-        for pattern, mod in (
-            (r"\bwgs\b|whole genome sequenc", "WGS"),
-            (r"\bwxs\b|\bwes\b|whole exome sequenc", "WXS"),
-            (r"\bgwas\b|genotyping array|snp array", "GWAS"),
-            (r"\brna-?seq\b|transcriptom", "RNA-SEQ"),
-        ):
-            if re.search(pattern, q_lower):
-                predicates.append({"type": "modality", "value": mod, "raw": mod})
-
-        if "general research use" in q_lower or re.search(r"\bgru\b", q_lower):
-            predicates.append({"type": "consent", "value": "GRU", "raw": "GRU"})
-        elif "health/medical/biomedical" in q_lower or re.search(r"\bhmb\b", q_lower):
-            predicates.append({"type": "consent", "value": "HMB", "raw": "HMB"})
-
-        cond_matches = re.findall(
-            r"(?:diagnosed with|patients with|subjects with|with|having)\s+([a-z0-9\-\s]{3,40}?)(?=\s+(?:and|or|aged|age|with|who|undergoing|having|in)\b|[,.?;]|$)",
-            q_lower,
-        )
-        stop_phrases = {"wgs", "wxs", "wes", "gwas", "rna-seq", "rnaseq", "age", "consent", "gru", "hmb"}
-        for cand in cond_matches:
-            cleaned = cand.strip()
-            if cleaned and cleaned not in stop_phrases and not cleaned.startswith("age"):
-                predicates.append({"type": "condition", "value": cleaned, "raw": cleaned})
-
-        return {"predicates": predicates}
+_CACHED_SUITES: dict[tuple[str, str, str, str, str], OfflineModelSuite] = {}
 
 
-class RealCPUOfflineSuite(OfflineModelSuite):
-    """
-    100% offline CPU model suite loading pre-cached weights from /models:
-      - Embedder: BAAI/bge-small-en-v1.5
-      - Reranker: cross-encoder/ms-marco-MiniLM-L-6-v2
-      - NLI:      cross-encoder/nli-deberta-v3-xsmall
-      - LLM:      optional local Q4_K_M GGUF via llama-cpp-python (falls back to deterministic parser if GGUF absent)
-    """
-
-    def __init__(self, cfg: ModelConfig) -> None:
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-        self.cfg = cfg
-        self._rule_fallback = DeterministicMockSuite()
-        self._embedder: Any = None
-        self._reranker: Any = None
-        self._nli: Any = None
-        self._llm: Any = None
-        self._llm_checked = False
-
-    def _get_embedder(self) -> Any:
-        if self._embedder is None:
-            from sentence_transformers import SentenceTransformer  # type: ignore
-
-            local_dir = _local_repo_path(self.cfg.models_dir, self.cfg.embedder_id)
-            if not local_dir.exists():
-                raise FileNotFoundError(f"Offline embedder weights missing at {local_dir}")
-            logger.info("Loading local embedder from %s", local_dir)
-            self._embedder = SentenceTransformer(str(local_dir), device="cpu", local_files_only=True)
-        return self._embedder
-
-    def _get_reranker(self) -> Any:
-        if self._reranker is None:
-            from sentence_transformers import CrossEncoder  # type: ignore
-
-            local_dir = _local_repo_path(self.cfg.models_dir, self.cfg.reranker_id)
-            if not local_dir.exists():
-                raise FileNotFoundError(f"Offline reranker weights missing at {local_dir}")
-            logger.info("Loading local cross-encoder reranker from %s", local_dir)
-            self._reranker = CrossEncoder(str(local_dir), device="cpu", local_files_only=True)
-        return self._reranker
-
-    def _get_nli(self) -> Any:
-        if self._nli is None:
-            from sentence_transformers import CrossEncoder  # type: ignore
-
-            local_dir = _local_repo_path(self.cfg.models_dir, self.cfg.nli_id)
-            if not local_dir.exists():
-                raise FileNotFoundError(f"Offline NLI weights missing at {local_dir}")
-            logger.info("Loading local NLI model from %s", local_dir)
-            self._nli = CrossEncoder(str(local_dir), device="cpu", local_files_only=True)
-        return self._nli
-
-    def _get_gguf_llm(self) -> Any:
-        if not self._llm_checked:
-            self._llm_checked = True
-            gguf_path = Path(self.cfg.models_dir) / self.cfg.gguf_filename
-            if gguf_path.exists():
-                try:
-                    from llama_cpp import Llama  # type: ignore
-
-                    logger.info("Loading local GGUF model from %s", gguf_path)
-                    self._llm = Llama(
-                        model_path=str(gguf_path),
-                        n_ctx=self.cfg.n_ctx,
-                        n_threads=self.cfg.n_threads,
-                        seed=self.cfg.seed,
-                        verbose=False,
-                    )
-                except Exception as exc:
-                    logger.warning("GGUF load skipped (%s); using deterministic rule parser", exc)
-        return self._llm
-
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        model = self._get_embedder()
-        vecs = model.encode(list(texts), normalize_embeddings=True, convert_to_numpy=True)
-        return [row.tolist() for row in vecs]
-
-    def rerank(self, query: str, passages: Sequence[str]) -> list[float]:
-        if not passages:
-            return []
-        model = self._get_reranker()
-        pairs = [(query, p) for p in passages]
-        raw_scores = model.predict(pairs)
-        # Sigmoid normalize logits into (0, 1)
-        return [float(1.0 / (1.0 + math.exp(-float(s)))) for s in raw_scores]
-
-    def verify_entailment(self, premise: str, hypothesis: str) -> float:
-        clean_hyp = re.sub(r"\[PMC\d+\]", "", hypothesis, flags=re.IGNORECASE).strip()
-        if not clean_hyp:
-            return 1.0
-        model = self._get_nli()
-        # cross-encoder/nli-deberta-v3-* outputs logits in order: [contradiction, entailment, neutral]
-        logits = model.predict([(premise, clean_hyp)])[0]
-        exp_vals = [math.exp(float(x)) for x in logits]
-        probs = [v / sum(exp_vals) for v in exp_vals]
-        entailment_prob = probs[1]
-        return float(entailment_prob)
-
-    def generate_json(self, prompt: str, schema_hint: str = "", seed: int = 42) -> dict[str, Any]:
-        llm = self._get_gguf_llm()
-        if llm is None:
-            return self._rule_fallback.generate_json(prompt, schema_hint=schema_hint, seed=seed)
-        out = llm(
-            f"Respond with compact valid JSON only.\n{prompt}\nJSON:",
-            max_tokens=256,
-            temperature=0.0,
-            seed=seed,
-            stop=["\n\n"],
-        )
-        text = out["choices"][0]["text"].strip()
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return self._rule_fallback.generate_json(prompt, schema_hint=schema_hint, seed=seed)
-
-
-_CACHED_SUITES: dict[tuple[str, str, str], OfflineModelSuite] = {}
-
-
-def load_offline_llm(
-    model_path: str | None = None,
-    config_overrides: dict[str, Any] | None = None,
-) -> OfflineModelSuite:
-    """Factory returning either DeterministicMockSuite or RealCPUOfflineSuite."""
-    ov = dict(config_overrides or {})
-    if model_path:
-        ov["gguf_filename"] = Path(model_path).name
-        ov["models_dir"] = str(Path(model_path).parent)
-    cfg = resolve_model_config(ov)
-    cache_key = (cfg.backend, cfg.models_dir, cfg.gguf_filename)
+def load_offline_llm(config_overrides: dict[str, Any] | None = None) -> OfflineModelSuite:
+    """Factory: DeterministicMockSuite (default, tests) or the real offline LocalModelSuite (SPARK_MODEL_BACKEND=real)."""
+    cfg = resolve_model_config(config_overrides)
+    cache_key = (cfg.backend, cfg.models_dir, cfg.embedder_id, cfg.reranker_id, cfg.nli_id)
     if cache_key not in _CACHED_SUITES:
         if cfg.backend == "real":
-            _CACHED_SUITES[cache_key] = RealCPUOfflineSuite(cfg)
+            from common.model_backend import LocalModelSuite  # heavy deps (torch, transformers) only when selected
+
+            _CACHED_SUITES[cache_key] = LocalModelSuite(cfg)
         else:
             _CACHED_SUITES[cache_key] = DeterministicMockSuite()
     return _CACHED_SUITES[cache_key]

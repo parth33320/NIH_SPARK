@@ -8,6 +8,7 @@ from typing import Any
 from common.io_adapters import read_records, write_records
 from common.local_llm import OfflineLLMBackend, load_offline_llm
 from common.logging_utils import get_logger
+from common.submission_schema import build_task166_record, env_flag, resolve_metadata
 
 logger = get_logger("pubmed.task166")
 
@@ -58,8 +59,13 @@ def retrieve_provenance_candidates(
     query: str,
     llm: OfflineLLMBackend | None = None,
     pool_k: int = 25,
+    neural: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Stage 1: Multi-query BM25F + RRF. Stage 2: Provenance reranker prioritizing primary discovery studies."""
+    """
+    Stage 1: multi-query BM25F + RRF. Stage 2: dense + cross-encoder re-scoring of that pool, fused by RRF (
+eural;
+    default on, SPARK_NEURAL_RETRIEVAL=0 turns it off). Stage 3: provenance multiplier prioritizing primary studies.
+    """
     query_variants = expand_provenance_query(query, llm=llm)
     rrf_scores: dict[str, float] = {}
     rrf_k = 60.0
@@ -70,7 +76,7 @@ def retrieve_provenance_candidates(
             continue
         rows = conn.execute(
             """
-            SELECT pmcid, bm25(fts_articles, 4.0, 2.5, 2.0, 1.5, 1.0) AS rank_score
+            SELECT doc_id, bm25(fts_articles, 0.0, 0.0, 0.0, 4.0, 2.5, 2.0, 1.5, 1.0) AS rank_score
             FROM fts_articles
             WHERE fts_articles MATCH ?
             ORDER BY rank_score ASC
@@ -79,8 +85,8 @@ def retrieve_provenance_candidates(
             (fts_query, pool_k),
         ).fetchall()
         for rank_idx, row in enumerate(rows, start=1):
-            pmcid = row["pmcid"]
-            rrf_scores[pmcid] = rrf_scores.get(pmcid, 0.0) + (1.0 / (rrf_k + rank_idx))
+            doc_id = row["doc_id"]
+            rrf_scores[doc_id] = rrf_scores.get(doc_id, 0.0) + (1.0 / (rrf_k + rank_idx))
 
     if not rrf_scores:
         return []
@@ -91,8 +97,8 @@ def retrieve_provenance_candidates(
     }
 
     reranked: list[dict[str, Any]] = []
-    for pmcid, rrf in rrf_scores.items():
-        art = conn.execute("SELECT * FROM articles WHERE pmcid = ?", (pmcid,)).fetchone()
+    for doc_id, rrf in rrf_scores.items():
+        art = conn.execute("SELECT * FROM articles WHERE doc_id = ?", (doc_id,)).fetchone()
         if art is None:
             continue
 
@@ -112,25 +118,74 @@ def retrieve_provenance_candidates(
 
         final_score = (rrf * 10.0 + coverage) * provenance_multiplier
         reranked.append({
+            "doc_id": art["doc_id"],
             "pmcid": art["pmcid"],
             "pmid": art["pmid"],
             "title": art["title"],
             "pub_year": art["pub_year"],
             "score": round(final_score, 6),
+            "_multiplier": provenance_multiplier,
+            "_text": _document_text(art),
         })
 
-    reranked.sort(key=lambda item: (-item["score"], item["pmcid"]))
+    reranked.sort(key=lambda item: (-item["score"], item["doc_id"]))
+    if llm is not None and len(reranked) > 1 and (neural if neural is not None else env_flag("SPARK_NEURAL_RETRIEVAL", True)):
+        reranked = _neural_fuse(query, reranked, llm)
+    for item in reranked:
+        item.pop("_multiplier", None)
+        item.pop("_text", None)
     return reranked
+
+
+MAX_DOC_CHARS = 2000  # the encoders truncate at 512 tokens anyway
+
+
+def _document_text(art: sqlite3.Row) -> str:
+    title = (art["title"] or "").strip()
+    abstract = (art["abstract"] or "").strip()
+    return f"{title}. {abstract}"[:MAX_DOC_CHARS] if abstract else title
+
+
+def _neural_fuse(query: str, items: list[dict[str, Any]], llm: OfflineLLMBackend, rrf_k: float = 60.0) -> list[dict[str, Any]]:
+    """
+    Re-rank the lexical candidate pool with the offline models and fuse the rankings with reciprocal-rank fusion:
+      1. lexical  (multi-query BM25F + RRF, the order `items` arrives in)
+      2. dense    (bi-encoder cosine; the embedder's query prefix is applied to the query only)
+      3. cross-encoder relevance (query, title + abstract)
+    The provenance multiplier (primary study over review) is applied after fusion. This re-scores a lexically retrieved
+    pool; it is not a first-stage dense retriever.
+    """
+    texts = [it["_text"] for it in items]
+    q_vec = llm.embed_query([query])[0]
+    dense = [llm.cosine_similarity(q_vec, d) for d in llm.embed_documents(texts)]
+    cross = llm.rerank(query, texts)
+
+    def ranks(values: list[float]) -> list[int]:
+        order = sorted(range(len(values)), key=lambda i: (-values[i], i))
+        out = [0] * len(values)
+        for rank, i in enumerate(order, start=1):
+            out[i] = rank
+        return out
+
+    lex_rank = list(range(1, len(items) + 1))  # items are already sorted by the lexical score
+    d_rank, c_rank = ranks(dense), ranks(cross)
+    for i, it in enumerate(items):
+        fused = sum(1.0 / (rrf_k + r) for r in (lex_rank[i], d_rank[i], c_rank[i]))
+        it["score"] = round(fused * it["_multiplier"], 6)
+        it["dense_score"], it["rerank_score"] = round(dense[i], 4), round(cross[i], 4)
+    items.sort(key=lambda item: (-item["score"], item["doc_id"]))
+    return items
 
 
 def run_task166(
     db_path: str | Path,
     queries_path: str | Path,
     output_path: str | Path,
-    model_path: str | None = None,
     top_k: int = 5,
+    team_id: str | None = None,
+    submission_id: str | None = None,
 ) -> int:
-    llm = load_offline_llm(model_path=model_path)
+    llm = load_offline_llm()
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
 
@@ -138,16 +193,11 @@ def run_task166(
 
     def _generate() -> Any:
         for q in queries:
-            qid = str(q.get("query_id") or q.get("id") or "q0")
-            qtext = str(q.get("query") or q.get("text") or "")
+            qid = str(q["info_need_id"])
+            qtext = str(q["info_need"])
             candidates = retrieve_provenance_candidates(conn, qtext, llm=llm, pool_k=25)[:top_k]
-            yield {
-                "query_id": qid,
-                "query": qtext,
-                "ranked_pmcids": [c["pmcid"] for c in candidates],
-                "ranked_pmids": [c["pmid"] for c in candidates if c["pmid"]],
-                "results": candidates,
-            }
+            team, sub = resolve_metadata(q, team_id, submission_id)
+            yield build_task166_record(team, sub, qid, qtext, candidates)  # [] when nothing retrieved
 
     written = write_records(output_path, _generate(), task_id=166)
     conn.close()

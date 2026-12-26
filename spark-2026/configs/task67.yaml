@@ -4,24 +4,25 @@ metric: MAA
 model:
   backend: real
   models_dir: /models
-  embedder_id: BAAI/bge-small-en-v1.5
+  embedder_id: bge-small-en-v1.5   # toggle: bge-small-en-v1.5 | pubmedbert-base-embeddings (env SPARK_EMBEDDER wins)
 io:
-  input_format: jsonl          # TODO(DEC30): Update to jsonl | csv | tsv
-  output_format: jsonl         # TODO(DEC30): Update to official output extension
+  input_format: jsonl          # official sample: one JSON object per line
+  output_format: jsonl
   output_file: task67_predictions.jsonl
+  emit_ont_none: false         # env SPARK_EMIT_ONT_NONE overrides; keep off until NLM's validator confirms ONT_NONE structure
   schema_mapping:
-    # TODO(DEC30): Replace left-hand keys with official Dec 30 input/output column names
+    # Official row: {metadata{team_id,submission_id,mapping_id}, source_variable{...}, mapping_targets{...}}
+    input_flatten: [metadata, source_variable]
     input_map:
-      variable_id: phv
-      table_id: pht
-      study_id: phs
-    output_map:
-      phv: phv
-      semantic_domain: semantic_domain
-      target_vocabulary: target_vocabulary
-      mapped_code: mapped_code
-      mapped_label: mapped_label
-      confidence: confidence
-      synthesized_context: synthesized_context
+      study_accession: phs
+      variable_accession: phv      # may be "" or unversioned
+      variable_name: name
+      variable_description: description
+    output_keys: [metadata, source_variable, mapping_targets]
+    metadata_keys: [team_id, submission_id, mapping_id]
+    source_variable_keys: [study_accession, variable_accession, variable_name, variable_description]
+    mapping_types: [exact, related, related/compound, ""]
+    mapping_target_keys: [mapping_type, UMLS_targets, RxNorm_targets, SNOMED_CT_targets, LOINC_targets]
+    target_format: "<code> | <name>"
 db_path: /tmp/spark_work/dbgap.sqlite
 vocab_path: /data/vocab/ontologies.jsonl

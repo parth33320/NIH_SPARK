@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+
+os.environ["SPARK_MODEL_BACKEND"] = "mock"  # unit tests never load real weights, whatever the shell has set
+
 import io
 import json
 import socket
@@ -52,6 +56,8 @@ class TestPhase1OfflineSuite(unittest.TestCase):
                     "description": "Whole genome sequencing of adult subjects with type 2 diabetes.",
                     "consent_codes": ["GRU"],
                     "modalities": ["WGS"],
+                    "version": 2,
+                    "participant_set": 1,
                 },
             )
             _add_json_to_tar(
@@ -143,49 +149,89 @@ class TestPhase1OfflineSuite(unittest.TestCase):
         self.assertEqual(counts["variables"], 4)
 
         out_path = self.root / "task67.jsonl"
-        run_task67(db_path=self.db_path, input_path=None, output_path=out_path)
-        rows = {r["phv"]: r for r in read_records(out_path)}
+        run_task67(db_path=self.db_path, input_path=None, output_path=out_path, team_id="tm", submission_id="sb")
+        rows = {r["source_variable"]["variable_accession"]: r for r in read_records(out_path)}
 
-        self.assertEqual(rows["phv000333"]["semantic_domain"], "lab_test")
-        self.assertEqual(rows["phv000333"]["mapped_code"], "LOINC:2339-0")
+        glucose = rows["phv000333"]
+        self.assertEqual(glucose["metadata"]["team_id"], "tm")
+        self.assertEqual(glucose["source_variable"]["study_accession"], "phs000111.v2.p1")
+        self.assertEqual(glucose["mapping_targets"]["LOINC_targets"], ["2339-0 | Glucose [Mass/volume] in Blood"])
+        self.assertEqual(glucose["mapping_targets"]["mapping_type"], "exact")
 
-        self.assertEqual(rows["phv000334"]["semantic_domain"], "demographic")
-        self.assertEqual(rows["phv000334"]["mapped_code"], "UMLS:C0001779")
+        # Multi-vocab exact target: one concept reported in two vocabularies
+        age = rows["phv000334"]["mapping_targets"]
+        self.assertEqual(age["UMLS_targets"], ["C0001779 | Age"])
+        self.assertEqual(age["SNOMED_CT_targets"], ["424144002 | Current chronological age"])
 
-        self.assertIsNone(rows["phv000335"]["mapped_code"])
+        # Unit mismatch leaves the variable unmapped; ONT_NONE stays off without the flag
+        unmapped = rows["phv000335"]["mapping_targets"]
+        self.assertEqual(unmapped["mapping_type"], "")
+        self.assertEqual(unmapped["LOINC_targets"], [])
+
+    def test_task67_official_input_echoes_accessions_and_ont_none_flag(self) -> None:
+        build_dbgap_index(self.tar_path, self.db_path)
+        in_path = self.root / "variables.jsonl"
+        meta = {"team_id": "tm", "submission_id": "sb"}
+        write_records(
+            in_path,
+            [
+                {
+                    "metadata": {**meta, "mapping_id": "dbT1_001"},
+                    "source_variable": {
+                        "study_accession": "phs000111.v2.p1",
+                        "variable_accession": "phv000333.v1.p1",
+                        "variable_name": "FBG_VAL",
+                        "variable_description": "Fasting blood glucose measurement",
+                    },
+                },
+                {
+                    "metadata": {**meta, "mapping_id": "dbT1_002"},
+                    "source_variable": {
+                        "study_accession": "phs000111.v2.p1",
+                        "variable_accession": "phv000335",
+                        "variable_name": "GLUCOSE_BAD_UNIT",
+                        "variable_description": "Fasting blood glucose",
+                    },
+                },
+            ],
+        )
+        out_path = self.root / "t67.jsonl"
+        run_task67(self.db_path, in_path, out_path)
+        first, second = list(read_records(out_path))
+        self.assertEqual(first["metadata"]["mapping_id"], "dbT1_001")
+        self.assertEqual(first["source_variable"]["variable_accession"], "phv000333.v1.p1")  # echoed verbatim
+        self.assertEqual(first["mapping_targets"]["LOINC_targets"], ["2339-0 | Glucose [Mass/volume] in Blood"])
+        self.assertEqual(second["mapping_targets"]["mapping_type"], "")  # kg is incompatible with every LOINC glucose entry
+
+        run_task67(self.db_path, in_path, out_path, emit_ont_none=True)
+        flagged = list(read_records(out_path))
+        self.assertEqual(flagged[1]["mapping_targets"], {"ONT_NONE": []})
+        self.assertEqual(flagged[0]["mapping_targets"]["mapping_type"], "exact")
 
     def test_task100_hard_constraints_and_calibrated_abstention(self) -> None:
         build_dbgap_index(self.tar_path, self.db_path)
         queries_path = self.root / "queries.jsonl"
         out_path = self.root / "task100.jsonl"
 
+        def _q(qid: str, text: str) -> dict:
+            return {"metadata": {"team_id": "tm", "submission_id": "sb", "info_need_id": qid, "info_need": text}}
+
         write_records(
             queries_path,
             [
-                {
-                    "query_id": "q_match_adult_t2d",
-                    "query": "Find WGS studies of adults with type 2 diabetes and GRU consent.",
-                },
-                {
-                    "query_id": "q_fail_pediatric_wgs",
-                    "query": "Find WGS studies of patients with type 2 diabetes aged 5 to 12.",
-                },
-                {
-                    "query_id": "q_abstain_impossible",
-                    "query": "Find RNA-seq studies of patients with Alzheimer disease aged 60 to 80.",
-                },
+                _q("q_match_adult_t2d", "Find WGS studies of adults with type 2 diabetes and GRU consent."),
+                _q("q_fail_pediatric_wgs", "Find WGS studies of patients with type 2 diabetes aged 5 to 12."),
+                _q("q_abstain_impossible", "Find RNA-seq studies of patients with Alzheimer disease aged 60 to 80."),
             ],
         )
 
         run_task100(db_path=self.db_path, queries_path=queries_path, output_path=out_path)
-        results = {r["query_id"]: r for r in read_records(out_path)}
+        results = {r["metadata"]["info_need_id"]: r for r in read_records(out_path)}
 
-        matched_ids = [s["phs"] for s in results["q_match_adult_t2d"]["studies"]]
-        self.assertEqual(matched_ids, ["phs000111"])
-
-        self.assertEqual(results["q_fail_pediatric_wgs"]["studies"], [])
-
-        self.assertEqual(results["q_abstain_impossible"]["studies"], [])
+        self.assertEqual(results["q_match_adult_t2d"]["results"], ["phs000111.v2.p1"])  # versioned accession
+        self.assertEqual(results["q_match_adult_t2d"]["metadata"]["team_id"], "tm")
+        self.assertEqual(results["q_fail_pediatric_wgs"]["results"], [])
+        self.assertEqual(results["q_abstain_impossible"]["results"], [])
 
     def test_io_schema_swap_and_metrics(self) -> None:
         csv_path = self.root / "sample.csv"

@@ -4,20 +4,19 @@ metric: NDCG
 model:
   backend: real
   models_dir: /models
-  embedder_id: BAAI/bge-small-en-v1.5
+  embedder_id: bge-small-en-v1.5   # toggle: bge-small-en-v1.5 | pubmedbert-base-embeddings (env SPARK_EMBEDDER wins)
 io:
-  input_format: jsonl          # TODO(DEC30): Update to official query file format
-  output_format: jsonl         # TODO(DEC30): Update to official submission format
+  input_format: jsonl          # official sample: one JSON object per line
+  output_format: jsonl
   queries_file: queries.jsonl
   output_file: task100_predictions.jsonl
-  allow_empty_abstention: true # Empty list [] permitted when zero studies satisfy constraints
+  allow_empty_abstention: true # results: [] when no study qualifies
   schema_mapping:
-    # TODO(DEC30): Replace with official Dec 30 Task 100 query/submission keys
+    # Official row: {metadata{team_id,submission_id,info_need_id,info_need}, results[]}
+    input_flatten: [metadata]
     input_map:
-      id: query_id
-      text: query
-    output_map:
-      query_id: query_id
-      studies: studies
+      request: info_need           # reader accepts `request` as a fallback for `info_need`
+    output_keys: [metadata, results]
+    results_format: "phsXXXXXX.vY.pZ"   # ranked, versioned
 db_path: /tmp/spark_work/dbgap.sqlite
 top_k: 20
