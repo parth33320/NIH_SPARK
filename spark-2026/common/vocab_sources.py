@@ -151,6 +151,8 @@ def iter_snomed(tree: SourceTree, say: Callable[[str], None] = lambda s: None) -
 def iter_loinc(tree: SourceTree, say: Callable[[str], None] = lambda s: None) -> Iterator[ConceptRow]:
     """LOINC codes with the long common name as the preferred term; short name, component and related names as search terms."""
     names = tree.find(r"(?:^|/)Loinc\.csv$") or _require(tree, r"(?:^|/)LoincTableCore\.csv$", "LOINC table")
+    # The LOINC zip ships a second Loinc.csv under AccessoryFiles/PanelsAndForms/; the main table is always preferred.
+    names = sorted(names, key=lambda n: (0 if "LoincTable" in n.replace("\\", "/").split("/") else 1, n))
     with tree.open_text(names[0]) as fh:
         for rec in csv.DictReader(fh):
             code = (rec.get("LOINC_NUM") or "").strip()

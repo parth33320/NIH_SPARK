@@ -150,6 +150,20 @@ class TestTask67AgainstIndex(VocabFixture):
                 run_task67(db_path=Path(d) / "x.sqlite", input_path=None, output_path=Path(d) / "o.jsonl", vocab_db=Path(d) / "missing.sqlite")
 
 
+class TestLoincPrefersTheMainTable(unittest.TestCase):
+    def test_loinc_table_folder_wins_over_accessory_copy(self) -> None:
+        from common.vocab_sources import SourceTree, iter_loinc
+
+        header = "LOINC_NUM,COMPONENT,CLASS,STATUS,SHORTNAME,LONG_COMMON_NAME,RELATEDNAMES2,EXAMPLE_UCUM_UNITS\n"
+        with tempfile.TemporaryDirectory() as d:
+            main, extra = Path(d) / "LoincTable", Path(d) / "AccessoryFiles" / "PanelsAndForms"
+            main.mkdir(parents=True)
+            extra.mkdir(parents=True)
+            (main / "Loinc.csv").write_text(header + "1-1,Glucose,CHEM,ACTIVE,G,Glucose in Blood,,mg/dL\n", encoding="utf-8")
+            (extra / "Loinc.csv").write_text(header + "9-9,Decoy,CHEM,ACTIVE,D,Decoy panel row,,\n", encoding="utf-8")
+            self.assertEqual([r.code for r in iter_loinc(SourceTree(Path(d)))], ["1-1"])
+
+
 class TestEvalTask1Script(VocabFixture):
     def test_prints_backend_and_explains_a_row(self) -> None:
         import contextlib
