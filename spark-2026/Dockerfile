@@ -17,14 +17,16 @@ COPY common/ /app/common/
 COPY dbgap/ /app/dbgap/
 COPY pubmed/ /app/pubmed/
 COPY configs/ /app/configs/
-COPY tests/ /app/tests/
 COPY scripts/ /app/scripts/
-# Prebuilt indexes (dbgap.sqlite, pubmed.sqlite) produced beforehand by `python -m scripts.build_indexes`.
-# The build fails here if ./index is missing, by design: run.sh never builds an index at startup.
-COPY index/ /index/
 # Models: run `python -m scripts.stage_models` first. It copies ONE weight format per model (model.safetensors plus the
 # config / tokenizer files) into ./models, about 1 GB instead of 4.4 GB of duplicate formats. .dockerignore guards this too.
+# (FAQ A4.15 recommends S3 for weights as well: mount them read-only at /models instead and this COPY can be dropped.)
 COPY models/ /models/
 COPY run.sh /app/run.sh
 RUN chmod +x /app/run.sh
+# The prebuilt indexes (dbgap.sqlite, pubmed.sqlite, vocab.sqlite, build_report.json) are deliberately NOT copied: pubmed.sqlite
+# is far too large for an image layer (FAQ A4.10 / A4.15). Mount the index folder READ-ONLY at /index at run time:
+#   docker run --network none -v <index>:/index:ro -v <data>:/data:ro -v <out>:/out <image> --task 100
+# run.sh never builds an index: a missing file stops the run with an error naming the fix (README_INDEX.md).
+VOLUME ["/index"]
 ENTRYPOINT ["/app/run.sh"]

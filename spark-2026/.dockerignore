@@ -3,6 +3,22 @@
 .git
 .pytest_cache
 
+# Licensed terminology downloads (SNOMED CT, LOINC, RxNorm, UMLS) and hand-annotation exports: never part of a build context.
+vocab_src/
+annotation/
+
+# Prebuilt indexes are NOT baked into the image: they are mounted read-only at /index (FAQ A4.10 / A4.11 / A4.15;
+# pubmed.sqlite is far too large for an image layer). Belt and braces, in case an index is built inside this folder.
+index/
+**/*.sqlite
+**/*.sqlite.building
+**/*.sqlite-wal
+**/*.sqlite-shm
+
+# Tests and local-only folders are not needed at runtime.
+tests/
+tmp/
+
 # One weight format per model ships in the image (model.safetensors). scripts/stage_models.py already copies only that,
 # these patterns are a second guard in case raw downloads are copied into ./models by hand.
 models/**/pytorch_model.bin

@@ -24,12 +24,21 @@ python -m scripts.build_indexes --input /path/to/nih_spark_data --index-dir ./in
 The build is streaming (constant memory) and atomic: each index is written to `<name>.building` and renamed only on
 success. Journal mode is switched to `DELETE`, so the files open from a read-only mount.
 
-## 2. Ship the index with the container (pick one)
-
-* **Copy into the image (default).** The `Dockerfile` has `COPY index/ /index/`, so run step 1 with
-  `--index-dir ./index` before `docker build`. The build fails if `./index` is missing.
-* **Mount at run time.** `docker run --network none -v "$PWD/index:/index:ro" -v "$PWD/data:/data:ro" -v "$PWD/out:/out" <image> --task 100`
-
+## 2. Ship the index with the container: mount it read-only (default)
+The index is **not** copied into the image. `pubmed.sqlite` is far too large for an image layer, and the FAQs allow it
+(A4.10: "Models, indices, and data do not need to be bundled within the Docker image"; A4.11: "Indices need to be prebuilt
+and uploaded as part of your solution. They may be included in the Docker image or provided separately"; A4.15: NIH gives
+each team an ECR repository and an S3 location and recommends keeping indices and model weights in S3, loaded at launch).
+Upload the build folder (`dbgap.sqlite`, `pubmed.sqlite`, `vocab.sqlite`, `build_report.json`) to your S3 location and
+mount it at `/index`:
+```bash
+docker run --network none -v "$INDEX_DIR:/index:ro" -v "$PWD/data:/data:ro" -v "$PWD/out:/out" <image> --task 100
+```
+Every index file is in journal mode `DELETE`, so the read-only mount works. `run.sh` checks the files exist and otherwise
+stops with an error that names the fix; it never builds an index. The image itself carries code plus the staged `./models`
+(about 1 GB); those can be mounted at `/models` as well (`SPARK_MODELS_DIR`). If NIH requires an index inside the image
+after all, add `COPY index/ /index/` to the `Dockerfile` and remove `index/` and `*.sqlite` from `.dockerignore`.
+Verify the uploaded files with the `sha256` values in `build_report.json` (`dbgap.sqlite`, `pubmed.sqlite`); `vocab.sqlite` is covered by `MANIFEST_SHA256.txt`.
 ## PubMed / PMC sources
 
 `<input>/pubmed_snapshot/` (or each `--pubmed-source <dir-or-file>`, repeatable) may mix:

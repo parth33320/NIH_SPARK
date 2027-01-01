@@ -168,8 +168,24 @@ def build_output_serializer(spec: TaskSchemaSpec) -> Callable[[dict[str, Any]], 
     return _serialize
 
 
+def find_input_file(in_dir: Path, stem: str) -> Path:
+    """
+    The input file for one task inside `in_dir`: `<stem>.jsonl` (what run.sh documents) or the official samples' naming
+    `<stem>.jsonl.txt`. When neither exists but the folder holds exactly ONE *.jsonl / *.jsonl.txt file, that file is used.
+    Otherwise the preferred name is returned so the caller's "file not found" message names it.
+    """
+    in_dir = Path(in_dir)
+    for name in (f"{stem}.jsonl", f"{stem}.jsonl.txt"):
+        if (in_dir / name).is_file():
+            return in_dir / name
+    found = sorted(p for p in in_dir.glob("*") if p.is_file() and p.name.lower().endswith((".jsonl", ".jsonl.txt")))
+    return found[0] if len(found) == 1 else in_dir / f"{stem}.jsonl"
+
+
 def detect_format(path: Path) -> FormatType:
     suffix = path.suffix.lower()
+    if suffix == ".txt" and path.name.lower().endswith(".jsonl.txt"):  # the official samples are named *.jsonl.txt
+        return "jsonl"
     if suffix == ".jsonl":
         return "jsonl"
     if suffix == ".json":

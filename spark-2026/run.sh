@@ -42,6 +42,7 @@ python3 - "$TASK" "$INPUT_DIR" "$OUTPUT_DIR" <<'PY'
 import sys
 from pathlib import Path
 from common.index_paths import DBGAP_DB_NAME, PUBMED_DB_NAME, VOCAB_DB_NAME, require_prebuilt_index
+from common.io_adapters import find_input_file
 from dbgap.task67_normalize import run_task67
 from dbgap.task100_feasibility import run_task100
 from pubmed.task166_provenance import run_task166
@@ -49,7 +50,7 @@ from pubmed.task199_synthesis import run_task199
 
 task, in_dir, out_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 if task == "67":
-    vars_in = in_dir / "variables.jsonl"
+    vars_in = find_input_file(in_dir, "variables")  # variables.jsonl, variables.jsonl.txt, or the only *.jsonl in the folder
     run_task67(
         db_path=require_prebuilt_index(DBGAP_DB_NAME),
         input_path=vars_in,  # required: a missing file stops the run (the whole index is never mapped)
@@ -60,20 +61,20 @@ if task == "67":
 elif task == "100":
     run_task100(
         db_path=require_prebuilt_index(DBGAP_DB_NAME),
-        queries_path=in_dir / "queries.jsonl",
+        queries_path=find_input_file(in_dir, "queries"),
         output_path=out_dir / "task100_predictions.jsonl",
     )
 elif task == "166":
     run_task166(
         db_path=require_prebuilt_index(PUBMED_DB_NAME),
-        queries_path=in_dir / "queries.jsonl",
+        queries_path=find_input_file(in_dir, "queries"),
         output_path=out_dir / "task166_predictions.jsonl",
         top_k=5,
     )
 elif task == "199":
     run_task199(
         db_path=require_prebuilt_index(PUBMED_DB_NAME),
-        queries_path=in_dir / "queries.jsonl",
+        queries_path=find_input_file(in_dir, "queries"),
         output_path=out_dir / "task199_predictions.jsonl",
     )
 else:

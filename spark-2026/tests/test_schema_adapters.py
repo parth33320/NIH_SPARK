@@ -58,6 +58,36 @@ def _t199_inputs():
     return sentences, references
 
 
+class TestInputFileDiscovery(unittest.TestCase):
+    def test_official_sample_naming_is_read_as_jsonl(self) -> None:
+        from common.io_adapters import detect_format, find_input_file, read_records
+
+        self.assertEqual(detect_format(Path("PM_PMC_Task1_Sample_Submission.jsonl.txt")), "jsonl")
+        self.assertEqual(detect_format(Path("x.JSONL.TXT")), "jsonl")
+        with self.assertRaises(ValueError):
+            detect_format(Path("notes.txt"))  # a plain .txt is still not a records file
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            rec = {"metadata": {"team_id": "t", "submission_id": "s", "info_need_id": "q1", "info_need": "a question"}}
+            (d / "queries.jsonl.txt").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            found = find_input_file(d, "queries")
+            self.assertEqual(found.name, "queries.jsonl.txt")
+            self.assertEqual(list(read_records(found, task_id=100))[0]["info_need_id"], "q1")
+
+    def test_preferred_name_wins_then_single_file_fallback_then_named_error(self) -> None:
+        from common.io_adapters import find_input_file
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.assertEqual(find_input_file(d, "queries"), d / "queries.jsonl")  # nothing there: caller reports this name
+            (d / "eval_needs_2027.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(find_input_file(d, "queries").name, "eval_needs_2027.jsonl")  # the only candidate
+            (d / "other.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(find_input_file(d, "queries"), d / "queries.jsonl")  # ambiguous: never guess
+            (d / "queries.jsonl").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(find_input_file(d, "queries").name, "queries.jsonl")  # preferred name wins
+
+
 class TestSchemaAdapters(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
